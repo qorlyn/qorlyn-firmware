@@ -90,6 +90,17 @@ This is a **conscious trade-off**: using Kyber for every onion layer would incre
 
 If you require long-term anonymity against quantum adversaries, **do not use Qorlyn's onion routing**.
 
+### Local credential setup and recovery
+
+On first boot, a device generates separate 32-character hexadecimal passwords for its Wi-Fi access point and Web UI and stores them in flash (NVS). Restarting or removing power preserves the credentials. If the store cannot be read or provisioned, the device leaves Wi-Fi access unavailable.
+
+1. Connect the device by USB to a trusted computer. Open its serial console at 115200 baud and pause any transcript capture. Enter `CREDENTIALS` to display the active passwords. Keep the output private.
+2. Join the device's `QORLYN-XXXXXXXX` network using its AP password. Open the AP URL from the boot log or `W`. Sign in as `admin` using the separate Web UI password.
+3. To rotate both passwords, enter `ROTATE-CREDENTIALS` on the local serial console. Reboot after the firmware confirms the change. Read the active passwords with `CREDENTIALS` and reconnect using the new pair.
+4. To recover access or reset credential provisioning, use `RESET-CREDENTIALS` on the local serial console and reboot after confirmation. This regenerates both passwords and clears the saved AP passwords for other nodes. Rotation preserves that peer configuration.
+
+To connect to an eligible lower-ID peer's AP, enter `STA-TRUST <peer_id> <peer_ap_password>` on the joining node and reboot. Use the AP password from the peer operator over a private channel. `STA-FORGET <peer_id>` removes that saved password after reboot. After rotating a peer's AP password, provision the new value on each node that joins it.
+
 ## Known security limitations
 
 These limitations are **consciously accepted** in this version. They are listed here so that anyone evaluating Qorlyn is aware of them before use.
@@ -127,11 +138,9 @@ Handshake rate limiting is set to 2 seconds per peer, with a global limit of 4 p
 
 **Severity:** Low. The system operates on LoRa, which is inherently bandwidth-constrained.
 
-### 7. Web UI uses HTTP Basic Auth
+### 7. Web UI uses HTTP authentication without TLS
 
-Default username: `admin`; default password: `gmesh2026`. Anyone connected to the device's AP network can attempt to log in.
-
-**Planned mitigation:** Configurable password on first boot; enforcing a change from the default.
+The Web UI authenticates with the device's active Web password and uses a Digest challenge for browser sign-in. State-changing actions require an authenticated POST with the anti-CSRF token from the current boot. A reboot replaces the token. The HTTP connection has no TLS, so use the Web UI on a trusted local network.
 
 ### 8. No secure boot / flash encryption
 
@@ -141,7 +150,7 @@ The firmware is unsigned. An attacker with physical access could load modified f
 
 If you use Qorlyn for actual communication:
 
-1. **Change the Web UI password** from the default (`admin`/`gmesh2026`)
+1. **Keep the AP and Web UI passwords private** and rotate them after suspected exposure.
 2. **Update frequently** when new releases are available
 3. **Do not use broadcast for sensitive messages** (they are sent in the clear)
 4. **Verify the peer's fingerprint** out-of-band (verbally or in person) if possible

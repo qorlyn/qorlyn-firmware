@@ -169,7 +169,7 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 3. **Follow the [first boot guide](https://qorlyn.org/docs/first-boot)**
 4. **Join the [Discord](https://qorlyn.org/discord)** for support
 
-For the local Web UI, connect to the node's `QORLYN-XXXXXXXX` access point and open the AP URL printed at boot or shown by the serial `W` command. The AP subnet is derived from the node ID.
+For the local Web UI, get the node's AP and Web passwords from its serial console, connect to `QORLYN-XXXXXXXX`, and open the AP URL printed at boot or shown by the serial `W` command. See [local credential setup and recovery](SECURITY.md#local-credential-setup-and-recovery).
 
 ### Project Files
 

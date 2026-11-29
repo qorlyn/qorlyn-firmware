@@ -1,6 +1,6 @@
 # Status
 
-Current status of the Qorlyn firmware, verified on actual hardware.
+Current firmware status, including prior hardware results and checks still pending.
 Last update: 10/10/2026.
 
 ## Test hardware
@@ -17,7 +17,8 @@ Last update: 10/10/2026.
 | Clean boot (no WDT, no crash) | ✅ Working |
 | SX1262 LoRa radio | ✅ Working |
 | SSD1306 OLED | ✅ Working |
-| WiFi AP + Web UI | ✅ Working |
+| WiFi AP + Web UI | ✅ Earlier bench result |
+| Per-device AP and Web credentials | ⚠️ Hardware verification pending |
 | WiFi STA discovery | ⚠️ Asynchronous scan implemented, hardware verification pending |
 | BLE peripheral | ✅ Working |
 | BLE central | ✅ Working |
@@ -125,10 +126,24 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 
 ## WiFi STA coexistence bench check
 
-1. Flash the same commit on two Heltec LoRa 32 V3.2 boards, attach the 868 MHz antennas, and record both serial consoles at 115200 baud. Label the higher-ID board A and the lower-ID board B. On each, use `W` to record the AP address and transport state. Connect a browser to A's AP and repeatedly load the Web UI during scanning, association and recovery. Record any stalled requests or disconnects and their duration.
+1. Flash the same commit on two Heltec LoRa 32 V3.2 boards, attach the 868 MHz antennas, and record both serial consoles at 115200 baud. Label the higher-ID board A and the lower-ID board B. Pause serial capture before reading B's AP password with `CREDENTIALS` and entering `STA-TRUST <B_ID> <peer_ap_password>` on A. Reboot A to activate the peer credential and resume capture. On each board, use `W` to record the AP address and transport state. Connect a browser to A's AP and repeatedly load the Web UI during scanning, association and recovery. Record any stalled requests or disconnects and their duration.
 2. Leave BLE scanning enabled. Capture BLE connection logs and the selected WiFi peer, RSSI, channel, and STA address. Expect A to associate with a lower-ID peer on channel 1. With more than one eligible peer, compare the selected RSSI with the other candidates. Record at least one actual BLE receive and one LoRa receive during the run from the transport shown in the receiver logs. A BLE connection or a `LoRa:1` readiness flag alone does not establish packet delivery. When testing WiFi payload delivery, capture an actual `[RX] WiFi` line separately from association.
 3. Remove B's AP during an established STA session, then restore it. Record the loss, backoff, new scan and reassociation on A while keeping the browser connected to A. To keep an independent BLE link active through the outage, use a third board with an ID above A, or disable only B's AP in a bench build. Check that AP access and LoRa traffic recover or continue throughout the exercise.
 4. Use `W` and the STA association log to capture the main task stack high-water mark in bytes. In a bench build, log `uxTaskGetStackHighWaterMark(nullptr)` from `radioTask` and `bleCentralScanTask` at a low rate. Sample before discovery and during scanning, association, BLE traffic, web requests and reconnects. Record the lowest free-stack value for each task. Attach timestamped serial logs, observed AP and STA addresses, Web UI timing, board revisions and the firmware commit. Hardware results remain pending.
+
+## Per-device credential bench check
+
+Flash the same commit on two boards and use the [local setup and recovery procedure](SECURITY.md#local-credential-setup-and-recovery). Record outcomes and timestamps only. Pause serial capture while reading or entering any password, and redact all passwords and CSRF tokens from logs, screenshots and reports.
+
+| Check | Expected result |
+| --- | --- |
+| First boot on two devices | Each board provides two distinct passwords. The AP and Web password on one board differ from the corresponding values on the other. Only the current AP password joins its network and only the current Web password signs in. |
+| Warm reboot, then rotation and reboot | A normal reboot preserves the pair. Local rotation activates a new pair on the next boot. Both old passwords are refused and the new pair persists across another reboot. |
+| Local credential reset | After reboot, a fresh pair works and previously saved STA peer credentials are gone. Reprovision the peer's AP password and verify discovery and association resume. |
+| Web actions | A normal authenticated UI action succeeds; an unauthenticated request, a GET to a mutation route, and a POST with an absent or invalid token leave the state unchanged. A token from an earlier boot is rejected. Verify the resulting state separately from the HTTP response. |
+| Unavailable credential storage | In a disposable bench fixture, a failed credential read or write leaves the access point and Web UI unavailable. Verify that previously configured credentials are retained if a staged rotation cannot be persisted. |
+
+Physical provisioning, browser session behavior and flash persistence remain pending on this build.
 
 ## Serial commands
 
@@ -144,6 +159,11 @@ Connection: 115200 baud, line ending `NL and CR`.
 | `B <msg>` | Broadcast | | `O <id> <hops> <msg>` | Onion routing |
 | `M` | Toggle policy |
 | `p` / `P` | Peer List / Policy |
+| `CREDENTIALS` | Locally show the active AP and Web passwords |
+| `ROTATE-CREDENTIALS` | Stage a new local password pair for reboot |
+| `RESET-CREDENTIALS` | Stage fresh local passwords and clear saved peer AP passwords |
+| `STA-TRUST <id> <passphrase>` | Stage a peer AP password for STA association |
+| `STA-FORGET <id>` | Remove a saved peer AP password for the next boot |
 | `W` | Transport state, AP Web UI address and main stack high-water mark |
 | `i` | Interference info |
 | `F <id>` | Forget peer |

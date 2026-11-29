@@ -39,9 +39,14 @@
 #include <esp_sleep.h>
 #include <esp_attr.h>
 #include <esp_wifi.h>
+#include <esp_random.h>
+#include <bootloader_random.h>
+#include <nvs.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/hmac_drbg.h"
+#include "mbedtls/platform_util.h"
 #include <RadioLib.h>
 #include <SPI.h>
 #include <WiFi.h>
@@ -130,9 +135,6 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 
 // WiFi
 #define WIFI_SSID_PREFIX     "QORLYN-"
-#define WIFI_PASSWORD        "gmesh2026"
-#define WEB_USER             "admin"
-#define WEB_PASS             "gmesh2026"
 #define UDP_DATA_PORT        4200
 static constexpr uint8_t WIFI_MESH_CHANNEL = 1;
 static constexpr uint32_t WIFI_STA_START_DELAY_MS = 3000;
@@ -143,6 +145,12 @@ static constexpr uint32_t WIFI_STA_RETRY_MS = 60000;
 static constexpr uint32_t WIFI_STA_LINK_LOSS_MS = 15000;
 static constexpr uint32_t WIFI_STA_AP_CLIENT_DEFER_MS = 10000;
 static constexpr uint16_t WIFI_STA_SCAN_RECORD_LIMIT = 64;
+static constexpr uint32_t ACCESS_RECORD_VERSION = 1;
+static constexpr size_t ACCESS_PASSWORD_BYTES = 16;
+static constexpr size_t ACCESS_PASSWORD_HEX = 2 * ACCESS_PASSWORD_BYTES;
+static constexpr size_t WEB_CSRF_BYTES = 32;
+static constexpr size_t STA_CREDENTIAL_LIMIT = 8;
+static constexpr size_t WPA_PASSPHRASE_LIMIT = 63;
 
 // BLE
 #define BLE_DEVICE_PREFIX    "QORLYN"
@@ -291,6 +299,18 @@ struct PendingPeer {
     unsigned long since;
 };
 
+struct StaCredential {
+    uint32_t peerID;
+    char password[WPA_PASSPHRASE_LIMIT + 1];
+};
+
+struct AccessCredentials {
+    uint32_t version;
+    char apPassword[ACCESS_PASSWORD_HEX + 1];
+    char webPassword[ACCESS_PASSWORD_HEX + 1];
+    StaCredential sta[STA_CREDENTIAL_LIMIT];
+};
+
 // ============================================================================
 // 5. GLOBALI
 // ============================================================================
@@ -366,10 +386,192 @@ static uint8_t s_onionA[ONION_BUF];
 static uint8_t s_onionB[ONION_BUF];
 static uint8_t s_onionPlain[ONION_BUF];
 
+static AccessCredentials g_accessActive;
+static AccessCredentials g_accessStaged;
+static bool g_accessReady = false;
+static bool g_accessChangesPending = false;
+static mbedtls_hmac_drbg_context g_accessRng;
+static bool g_accessRngReady = false;
+static char g_webCsrfToken[WEB_CSRF_BYTES * 2 + 1];
+
 // ============================================================================
 // 6. UTILITY
 // ============================================================================
 static inline uint32_t nowMs() { return millis(); }
+
+static bool credentialsReady() { return g_accessReady; }
+static const char* webUsername() { return "admin"; }
+static const char* webPassword() { return g_accessReady ? g_accessActive.webPassword : ""; }
+static const char* webCsrfToken() { return g_accessReady ? g_webCsrfToken : ""; }
+
+static void credentialsHex(const uint8_t* bytes, size_t count, char* result) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < count; i++) {
+        result[2 * i] = digits[bytes[i] >> 4];
+        result[2 * i + 1] = digits[bytes[i] & 15];
+    }
+    result[2 * count] = '\0';
+}
+
+static bool credentialsSeedRng() {
+    // Sample strong hardware entropy before Wi-Fi, BLE or ADC use. Runtime rotation uses the seeded DRBG.
+    uint8_t seed[48];
+    bootloader_random_enable();
+    esp_fill_random(seed, sizeof(seed));
+    bootloader_random_disable();
+    mbedtls_hmac_drbg_init(&g_accessRng);
+    const auto* sha256 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    g_accessRngReady = sha256 && mbedtls_hmac_drbg_seed_buf(&g_accessRng, sha256, seed, sizeof(seed)) == 0;
+    mbedtls_platform_zeroize(seed, sizeof(seed));
+    return g_accessRngReady;
+}
+
+static bool credentialsGeneratePair(AccessCredentials& candidate) {
+    uint8_t secrets[2 * ACCESS_PASSWORD_BYTES];
+    const bool ok = g_accessRngReady && mbedtls_hmac_drbg_random(&g_accessRng, secrets, sizeof(secrets)) == 0 &&
+                    memcmp(secrets, secrets + ACCESS_PASSWORD_BYTES, ACCESS_PASSWORD_BYTES) != 0;
+    if (ok) {
+        candidate.version = ACCESS_RECORD_VERSION;
+        credentialsHex(secrets, ACCESS_PASSWORD_BYTES, candidate.apPassword);
+        credentialsHex(secrets + ACCESS_PASSWORD_BYTES, ACCESS_PASSWORD_BYTES, candidate.webPassword);
+    }
+    mbedtls_platform_zeroize(secrets, sizeof(secrets));
+    return ok;
+}
+
+static bool staPasswordValid(const char* password) {
+    const size_t len = strnlen(password, WPA_PASSPHRASE_LIMIT + 1);
+    if (len < 8 || len > WPA_PASSPHRASE_LIMIT) return false;
+    for (size_t i = 0; i < len; i++) if (password[i] < ' ' || password[i] > '~') return false;
+    return true;
+}
+
+static bool credentialsValid(const AccessCredentials& candidate) {
+    if (candidate.version != ACCESS_RECORD_VERSION ||
+        candidate.apPassword[ACCESS_PASSWORD_HEX] != '\0' || candidate.webPassword[ACCESS_PASSWORD_HEX] != '\0' ||
+        strspn(candidate.apPassword, "0123456789ABCDEF") != ACCESS_PASSWORD_HEX ||
+        strspn(candidate.webPassword, "0123456789ABCDEF") != ACCESS_PASSWORD_HEX ||
+        memcmp(candidate.apPassword, candidate.webPassword, ACCESS_PASSWORD_HEX) == 0) return false;
+    for (size_t i = 0; i < STA_CREDENTIAL_LIMIT; i++) {
+        const auto& peer = candidate.sta[i];
+        if (!peer.peerID) continue;
+        if (peer.peerID == BROADCAST_ID || !staPasswordValid(peer.password)) return false;
+        for (size_t j = 0; j < i; j++) if (candidate.sta[j].peerID == peer.peerID) return false;
+    }
+    return true;
+}
+
+static esp_err_t credentialsRead(AccessCredentials& record) {
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("qorlyn-access", NVS_READONLY, &handle);
+    if (result != ESP_OK) return result;
+    size_t len = sizeof(record);
+    result = nvs_get_blob(handle, "credentials", &record, &len);
+    nvs_close(handle);
+    if (result == ESP_OK && (len != sizeof(record) || !credentialsValid(record))) return ESP_ERR_INVALID_STATE;
+    return result;
+}
+
+static bool credentialsWrite(const AccessCredentials& record) {
+    if (!credentialsValid(record)) return false;
+    nvs_handle_t handle;
+    if (nvs_open("qorlyn-access", NVS_READWRITE, &handle) != ESP_OK) return false;
+    const bool saved = nvs_set_blob(handle, "credentials", &record, sizeof(record)) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    return saved;
+}
+
+static bool credentialsSetup() {
+    if (!credentialsSeedRng()) return false;
+    AccessCredentials record = {};
+    const esp_err_t result = credentialsRead(record);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        if (!credentialsGeneratePair(record) || !credentialsWrite(record)) return false;
+    } else if (result != ESP_OK) {
+        return false;
+    }
+    uint8_t token[WEB_CSRF_BYTES];
+    if (mbedtls_hmac_drbg_random(&g_accessRng, token, sizeof(token)) != 0) {
+        mbedtls_platform_zeroize(&record, sizeof(record));
+        return false;
+    }
+    credentialsHex(token, sizeof(token), g_webCsrfToken);
+    mbedtls_platform_zeroize(token, sizeof(token));
+    g_accessActive = record;
+    g_accessStaged = record;
+    mbedtls_platform_zeroize(&record, sizeof(record));
+    g_accessReady = true;
+    return true;
+}
+
+static bool credentialsStage(const AccessCredentials& candidate) {
+    if (!credentialsWrite(candidate)) return false;
+    g_accessStaged = candidate;
+    g_accessChangesPending = true;
+    return true;
+}
+
+static bool credentialsRotate(bool factoryReset) {
+    if (!factoryReset && !g_accessReady) return false;
+    AccessCredentials candidate = factoryReset ? AccessCredentials{} : g_accessStaged;
+    const bool changed = credentialsGeneratePair(candidate) &&
+        (!g_accessReady || (strcmp(candidate.apPassword, g_accessActive.apPassword) &&
+                           strcmp(candidate.webPassword, g_accessActive.webPassword) &&
+                           strcmp(candidate.apPassword, g_accessStaged.apPassword) &&
+                           strcmp(candidate.webPassword, g_accessStaged.webPassword)));
+    const bool saved = changed && credentialsStage(candidate);
+    mbedtls_platform_zeroize(&candidate, sizeof(candidate));
+    return saved;
+}
+
+static bool staPeerEligible(uint32_t peer) {
+    return peer && peer < myID && (peer & 0xffff) != (myID & 0xffff);
+}
+
+static const char* staPasswordFor(uint32_t peer) {
+    if (!g_accessReady || !staPeerEligible(peer)) return nullptr;
+    for (const auto& entry : g_accessActive.sta) if (entry.peerID == peer) return entry.password;
+    return nullptr;
+}
+
+static bool staHasProvisionedPeer() {
+    if (!g_accessReady) return false;
+    for (const auto& peer : g_accessActive.sta) if (staPeerEligible(peer.peerID)) return true;
+    return false;
+}
+
+static bool credentialsSetSta(uint32_t peer, const char* password) {
+    if (!g_accessReady || !staPeerEligible(peer) || !staPasswordValid(password)) return false;
+    AccessCredentials candidate = g_accessStaged;
+    StaCredential* slot = nullptr;
+    for (auto& entry : candidate.sta) {
+        if (entry.peerID == peer) { slot = &entry; break; }
+        if (!entry.peerID && !slot) slot = &entry;
+    }
+    bool saved = false;
+    if (slot) {
+        *slot = {};
+        slot->peerID = peer;
+        memcpy(slot->password, password, strlen(password) + 1);
+        saved = credentialsStage(candidate);
+    }
+    mbedtls_platform_zeroize(&candidate, sizeof(candidate));
+    return saved;
+}
+
+static bool credentialsForgetSta(uint32_t peer) {
+    if (!g_accessReady || !staPeerEligible(peer)) return false;
+    AccessCredentials candidate = g_accessStaged;
+    bool saved = false;
+    for (auto& entry : candidate.sta) {
+        if (entry.peerID != peer) continue;
+        entry = {};
+        saved = credentialsStage(candidate);
+        break;
+    }
+    mbedtls_platform_zeroize(&candidate, sizeof(candidate));
+    return saved;
+}
 
 static uint8_t DynamicFEC(uint8_t lvl) {
     if (lvl <= 2) return 5;
@@ -1137,13 +1339,14 @@ static void wifiStaScanDone(arduino_event_id_t, arduino_event_info_t info) {
 }
 
 static void wifiSetup() {
+    if (!credentialsReady()) return;  // Fail closed: there is no fallback AP password.
     WiFi.persistent(false);
     WiFi.onEvent(wifiStaScanDone, ARDUINO_EVENT_WIFI_SCAN_DONE);
     const IPAddress apAddress = wifiApAddress(myID);
     char ssid[sizeof(WIFI_SSID_PREFIX) + 8];
     snprintf(ssid, sizeof(ssid), "%s%08X", WIFI_SSID_PREFIX, (unsigned)myID);
     if (!WiFi.mode(WIFI_AP_STA) || !WiFi.softAPConfig(apAddress, apAddress, WIFI_AP_MASK) ||
-        !WiFi.softAP(ssid, WIFI_PASSWORD, WIFI_MESH_CHANNEL)) {
+        !WiFi.softAP(ssid, g_accessActive.apPassword, WIFI_MESH_CHANNEL)) {
         Serial.println("[WiFi] AP setup failed");
         return;
     }
@@ -1169,7 +1372,7 @@ static void wifiStaSchedule(uint32_t now, uint32_t delayMs) {
 
 static void wifiStaStart() {
     wifiStaSchedule(nowMs(), WIFI_STA_START_DELAY_MS);
-    g_wifiStaEnabled.store(g_wifiReady.load());
+    g_wifiStaEnabled.store(g_wifiReady.load() && staHasProvisionedPeer());
 }
 
 static uint32_t wifiStaPeerID(const wifi_ap_record_t& record) {
@@ -1183,9 +1386,8 @@ static uint32_t wifiStaPeerID(const wifi_ap_record_t& record) {
         strspn(ssid + prefixLen, "0123456789abcdefABCDEF") != 8) return 0;
 
     const uint32_t peer = strtoul(ssid + prefixLen, nullptr, 16);
-    // Direct links toward lower IDs form a forest. Equal subnet suffixes are ambiguous.
-    if (peer == 0 || peer >= myID || (peer & 0xffff) == (myID & 0xffff)) return 0;
-    return peer;
+    // An eligible lower-ID peer must also have a locally provisioned password.
+    return staPasswordFor(peer) ? peer : 0;
 }
 
 static uint32_t wifiStaSelect(wifi_ap_record_t& best) {
@@ -1271,7 +1473,8 @@ static void wifiStaTick() {
                 Serial.println(result == WifiScanResult::Pending ? "[WiFi] STA scan timeout" : "[WiFi] STA scan failed");
             } else if (peer && !WiFi.STA.connected()) {
                 const char* ssid = reinterpret_cast<const char*>(best.ssid);
-                if (WiFi.STA.connect(ssid, WIFI_PASSWORD, WIFI_MESH_CHANNEL, best.bssid)) {
+                const char* password = staPasswordFor(peer);
+                if (password && WiFi.STA.connect(ssid, password, WIFI_MESH_CHANNEL, best.bssid)) {
                     g_wifiStaPeer = peer;
                     g_wifiStaState = WifiStaState::Connecting;
                     g_wifiStaSince = now;
@@ -2216,7 +2419,21 @@ static void heartbeatTick() {
 // 26. WEB UI
 // ============================================================================
 static bool webAuth(AsyncWebServerRequest* r) {
-    if (!r->authenticate(WEB_USER, WEB_PASS)) { r->requestAuthentication(); return false; }
+    if (!credentialsReady()) {
+        r->send(503, "text/plain", "Credenziali non disponibili");
+        return false;
+    }
+    if (!r->authenticate(webUsername(), webPassword())) { r->requestAuthentication(); return false; }
+    return true;
+}
+
+static bool webWriteAuth(AsyncWebServerRequest* r) {
+    if (!webAuth(r)) return false;
+    const auto* token = r->getParam("csrf", true);
+    if (!token || token->value() != webCsrfToken()) {
+        r->send(403, "text/plain", "Token di conferma non valido. Ricarica la pagina.");
+        return false;
+    }
     return true;
 }
 
@@ -2339,83 +2556,90 @@ static String pageMain() {
     h += "</div>";
 
     h += "<script>";
-    h += "function a(u){fetch(u).then(r=>r.ok?location.reload():r.text().then(t=>alert(t)));}";
-    h += "function wl(){var v=document.getElementById('wlid').value;if(v)a('/wl_add?id='+v);}";
+    h += "var csrf='"; h += webCsrfToken(); h += "';";
+    h += "function postForm(path,body){body.set('csrf',csrf);return fetch(path,{method:'POST',body:body});}";
+    h += "function a(u){var url=new URL(u,location.href);";
+    h += "postForm(url.pathname,url.searchParams).then(r=>r.ok?location.reload():r.text().then(t=>alert(t)));}";
+    h += "function wl(){var v=document.getElementById('wlid').value;if(v)a('/wl_add?id='+encodeURIComponent(v));}";
     h += "function s(t){";
     h += "var tg=document.getElementById('t').value,hp=document.getElementById('hops').value,";
     h += "msg=document.getElementById('m').value,ack=document.getElementById('ack').checked?'1':'0';";
-    h += "send(0);function send(f){fetch('/send',{method:'POST',";
-    h += "headers:{'Content-Type':'application/x-www-form-urlencoded'},";
-    h += "body:'type='+t+'&target='+tg+'&hops='+hp+'&ack='+ack+'&msg='+encodeURIComponent(msg)+'&force='+f";
-    h += "}).then(r=>{if(r.status===409){if(confirm('Target senza sessione. In chiaro?'))send(1);}";
+    h += "send(0);function send(f){postForm('/send',new URLSearchParams({type:t,target:tg,";
+    h += "hops:hp,ack:ack,msg:msg,force:f})).then(r=>{";
+    h += "if(r.status===409){if(!f&&confirm('Target senza sessione. In chiaro?'))send(1);}";
     h += "else if(!r.ok)r.text().then(x=>alert(x));});}}";
     h += "</script></body></html>";
     return h;
 }
 
 static void setupWeb() {
+    if (!credentialsReady()) return;
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         lastActivity = nowMs();
-        req->send(200, "text/html", pageMain());
+        auto* response = req->beginResponse(200, "text/html; charset=utf-8", pageMain());
+        response->addHeader("Cache-Control", "no-store");
+        response->addHeader("X-Frame-Options", "DENY");
+        req->send(response);
     });
-    server.on("/approve", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+    server.on("/approve", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        uint32_t id = strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16);
         bool ok = peerAcceptPending(id);
         req->send(ok?200:400, "text/plain", ok?"ok":"no");
     });
-    server.on("/reject", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+    server.on("/reject", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        uint32_t id = strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16);
         bool ok = peerRejectPending(id);
         req->send(ok?200:400, "text/plain", ok?"ok":"no");
     });
-    server.on("/forget", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        peerForget(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
+    server.on("/forget", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        peerForget(strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
-    server.on("/block", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+    server.on("/block", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        uint32_t id = strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16);
         peerForget(id); addBlocklist(id); removeWhitelist(id);
         req->send(200, "text/plain", "ok");
     });
-    server.on("/unblock", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        removeBlocklist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
+    server.on("/unblock", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        removeBlocklist(strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
-    server.on("/policy", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("p")) { req->send(400,"text/plain","no p"); return; }
-        int v = atoi(req->getParam("p")->value().c_str());
-        if (v < 0 || v > 3) { req->send(400,"text/plain","bad"); return; }
-        g_policy = (uint8_t)v;
+    server.on("/policy", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        const auto* policy = req->getParam("p", true);
+        if (!policy || policy->value().length() != 1 || policy->value()[0] < '0' || policy->value()[0] > '3') {
+            req->send(400,"text/plain","bad"); return;
+        }
+        g_policy = policy->value()[0] - '0';
         req->send(200, "text/plain", "ok");
     });
-    server.on("/wl_add", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+    server.on("/wl_add", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        uint32_t id = strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16);
         if (isBlocked(id)) { req->send(400,"text/plain","blocked"); return; }
         addWhitelist(id);
         req->send(200, "text/plain", "ok");
     });
-    server.on("/wl_del", HTTP_GET, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
-        if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
-        removeWhitelist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
+    server.on("/wl_del", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!webWriteAuth(req)) return;
+        if (!req->hasParam("id", true)) { req->send(400,"text/plain","no id"); return; }
+        removeWhitelist(strtoul(req->getParam("id", true)->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/send", HTTP_POST, [](AsyncWebServerRequest* req) {
-        if (!webAuth(req)) return;
+        if (!webWriteAuth(req)) return;
         lastActivity = nowMs();
         if (!req->hasParam("type", true) || !req->hasParam("target", true)) {
             req->send(400,"text/plain","param"); return;
@@ -2487,6 +2711,55 @@ static bool parseHex32(const char* s, uint32_t* out) {
     return true;
 }
 
+static bool credentialPeerID(const char* text, size_t len, uint32_t& peer) {
+    if (!len || len > 8 || strspn(text, "0123456789abcdefABCDEF") != len) return false;
+    peer = strtoul(text, nullptr, 16);
+    return true;
+}
+
+static bool credentialsSerialCommand(const char* line) {
+    if (strcmp(line, "CREDENTIALS") == 0) {
+        if (credentialsReady()) {
+            Serial.printf("[ACCESS] SSID %s%08X\n", WIFI_SSID_PREFIX, (unsigned)myID);
+            Serial.printf("[ACCESS] AP password %s\n", g_accessActive.apPassword);
+            Serial.printf("[ACCESS] Web login %s, password %s\n", webUsername(), webPassword());
+        } else {
+            Serial.println(F("[ACCESS] No active credentials. Use RESET-CREDENTIALS for local recovery."));
+        }
+        if (g_accessChangesPending) Serial.println(F("[ACCESS] Saved changes take effect after reboot."));
+        return true;
+    }
+    const bool reset = strcmp(line, "RESET-CREDENTIALS") == 0;
+    if (reset || strcmp(line, "ROTATE-CREDENTIALS") == 0) {
+        if (!credentialsRotate(reset)) Serial.println(F("[ACCESS] Credential change failed; active access unchanged."));
+        else if (reset) Serial.println(F("[ACCESS] New AP and Web credentials saved, STA peer passwords removed. Reboot to apply."));
+        else Serial.println(F("[ACCESS] New AP and Web credentials saved. Reboot to apply."));
+        return true;
+    }
+    if (strncmp(line, "STA-TRUST ", 10) == 0) {
+        const char* id = line + 10;
+        id += strspn(id, " \t");
+        const size_t len = strcspn(id, " \t");
+        uint32_t peer;
+        if (id[len] && credentialPeerID(id, len, peer) && credentialsSetSta(peer, id + len + 1)) {
+            Serial.println(F("[ACCESS] STA peer saved. Reboot to apply."));
+        } else {
+            Serial.println(F("[ACCESS] STA enrollment failed. Use a lower eligible ID and an 8-63 character WPA passphrase."));
+        }
+        return true;
+    }
+    if (strncmp(line, "STA-FORGET ", 11) == 0) {
+        const char* id = line + 11;
+        id += strspn(id, " \t");
+        uint32_t peer;
+        if (credentialPeerID(id, strlen(id), peer) && credentialsForgetSta(peer))
+            Serial.println(F("[ACCESS] STA peer removed. Reboot to apply."));
+        else Serial.println(F("[ACCESS] STA removal failed."));
+        return true;
+    }
+    return false;
+}
+
 static void serialHelp() {
     Serial.println(F("--- Qorlyn serial commands ---"));
     Serial.println(F("H <id>            handshake verso id"));
@@ -2500,6 +2773,11 @@ static void serialHelp() {
     Serial.println(F("p                 lista peer"));
     Serial.println(F("P                 mostra policy"));
     Serial.println(F("W                 stato trasporti"));
+    Serial.println(F("CREDENTIALS       mostra credenziali locali attive"));
+    Serial.println(F("ROTATE-CREDENTIALS  rigenera la coppia AP/Web al prossimo avvio"));
+    Serial.println(F("RESET-CREDENTIALS   rigenera la coppia e cancella password STA al prossimo avvio"));
+    Serial.println(F("STA-TRUST <id> <password AP>  registra credenziali peer via seriale"));
+    Serial.println(F("STA-FORGET <id>     rimuove credenziali STA al prossimo avvio"));
     Serial.println(F("i                 info interferenza"));
     Serial.println(F("F <id>            forget peer"));
     Serial.println(F("X <id>            block peer"));
@@ -2514,6 +2792,7 @@ static void serialHelp() {
 static void serialProcessLine(const char* line) {
     while (*line == ' ' || *line == '\t') line++;
     if (!*line) return;
+    if (credentialsSerialCommand(line)) return;
     char cmd = line[0];
     const char* a1 = line + 1;
     while (*a1 == ' ' || *a1 == '\t') a1++;
@@ -2672,6 +2951,8 @@ static void serialProcessLine(const char* line) {
                           g_wifiStaRouteReady.load() ? WiFi.localIP().toString().c_str() : "no",
                           (unsigned)WiFi.softAPgetStationNum(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
             if (g_wifiReady.load()) Serial.printf("Web UI http://%s\n", WiFi.softAPIP().toString().c_str());
+            Serial.printf("Access credentials: %s%s\n", credentialsReady() ? "ready" : "unavailable",
+                          g_accessChangesPending ? " (reboot pending)" : "");
             break;
         }
         case 'i': {
@@ -2702,6 +2983,7 @@ static void serialTick() {
             if (s_cmdLen > 0) {
                 s_cmdBuf[s_cmdLen] = 0;
                 serialProcessLine(s_cmdBuf);
+                mbedtls_platform_zeroize(s_cmdBuf, s_cmdLen);
                 s_cmdLen = 0;
             }
         } else if (s_cmdLen < sizeof(s_cmdBuf) - 1) {
@@ -2819,6 +3101,8 @@ void setup() {
     Serial.begin(115200);
     delay(300);
     Serial.println("\n=== Qorlyn ===");
+    if (credentialsSetup()) Serial.println("[ACCESS] Use CREDENTIALS locally to read active AP and Web passwords.");
+    else Serial.println("[ACCESS] WiFi and Web unavailable; use RESET-CREDENTIALS locally for recovery.");
     Serial.printf("GPacket=%u Peer=%u\n", (unsigned)sizeof(GPacket), (unsigned)sizeof(PeerSession));
 
     // Distinzione cold boot vs warm reset via RTC magic
