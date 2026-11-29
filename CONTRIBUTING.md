@@ -159,7 +159,7 @@ The commit body explains why, not what (the diff already says that).
 Install [Arduino CLI 1.3.1](https://github.com/arduino/arduino-cli/releases/tag/v1.3.1). From the root of a clean checkout, run:
 
 ```sh
-arduino-cli compile --profile heltec-v3 --output-dir build firmware
+arduino-cli compile --profile heltec-v3 --jobs 2 --output-dir build firmware
 ```
 
 The [build profile](firmware/sketch.yaml) pins the board target, ESP32 platform and libraries. Arduino CLI downloads these dependencies on first use. The main sketch is [firmware/firmware.ino](firmware/firmware.ino). The Kyber sources and compiler flags are included in the repository.
