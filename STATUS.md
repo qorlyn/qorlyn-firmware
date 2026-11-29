@@ -77,7 +77,7 @@ Unresolved. Possible approaches: time-slicing, dynamic priority, or mutual disab
 Never tested. Requires 3+ boards with pre-established Kyber sessions between all pairs along the path.
 
 ### Deep sleep
-The `enterSleep()` code is present but untested following recent fixes.
+Deep sleep and RTC recovery await the [Heltec hardware acceptance run](docs/DEEP_SLEEP_TEST_PLAN.md).
 
 ### Long-term stability
 All tests were short (minutes). No continuous 24-hour test has been performed.

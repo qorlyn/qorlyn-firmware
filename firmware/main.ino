@@ -34,9 +34,14 @@
 
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <Arduino.h>
+#include <atomic>
+#include <sys/time.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <esp_mac.h>
 #include <esp_sleep.h>
 #include <esp_attr.h>
+#include <esp_system.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecp.h"
@@ -107,6 +112,7 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define RX_SESSION_TIMEOUT   120000UL
 #define HEARTBEAT_INTERVAL_MS 30000UL
 #define LASTSEEN_RESET_MS    60000UL
+#define PEER_SESSION_TIMEOUT_MS (30UL * 60UL * 1000UL)
 #define STA_RETRY_INTERVAL_MS 60000UL
 
 #define KYBER_PK_SIZE        800
@@ -153,7 +159,10 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define REQUEST_MIN_INTERVAL 2000UL
 
 // RTC magic per distinguere cold boot da warm reset
-#define RTC_MAGIC            0x514F524Cu
+#define RTC_MAGIC            0x514F5202u
+static constexpr uint32_t SLEEP_IDLE_MS = 10UL * 60UL * 1000UL;
+static constexpr uint64_t SLEEP_TIMER_US = 60ULL * 1000000ULL;
+static constexpr uint32_t RADIO_PARK_TIMEOUT_MS = 2000;
 
 // ============================================================================
 // 3. TIPI
@@ -236,8 +245,8 @@ struct PeerSession {
     bool      has_x25519_pk;
     uint32_t  last_rx_seq;
     uint32_t  tx_seq;
-    unsigned long last_activity;
-    unsigned long last_request_time;
+    uint64_t  last_activity;
+    uint64_t  last_request_time;
     uint8_t   lastSeenProto;
 };
 
@@ -285,22 +294,23 @@ struct PendingPeer {
 // ============================================================================
 // 5. GLOBALI
 // ============================================================================
-RTC_DATA_ATTR uint32_t g_sessionCounter = 0;
-RTC_DATA_ATTR uint32_t g_myID           = 0;
-RTC_DATA_ATTR uint8_t  g_kyber_pk[KYBER_PK_SIZE];
-RTC_DATA_ATTR uint8_t  g_kyber_sk[KYBER_SK_SIZE];
-RTC_DATA_ATTR bool     g_kyber_ready    = false;
-RTC_DATA_ATTR uint8_t  g_x25519_sk[X25519_KEY_SIZE];
-RTC_DATA_ATTR uint8_t  g_x25519_pk[X25519_KEY_SIZE];
-RTC_DATA_ATTR bool     g_x25519_ready   = false;
+RTC_NOINIT_ATTR uint32_t g_sessionCounter;
+RTC_NOINIT_ATTR uint32_t g_myID;
+RTC_NOINIT_ATTR uint8_t  g_kyber_pk[KYBER_PK_SIZE];
+RTC_NOINIT_ATTR uint8_t  g_kyber_sk[KYBER_SK_SIZE];
+RTC_NOINIT_ATTR bool     g_kyber_ready;
+RTC_NOINIT_ATTR uint8_t  g_x25519_sk[X25519_KEY_SIZE];
+RTC_NOINIT_ATTR uint8_t  g_x25519_pk[X25519_KEY_SIZE];
+RTC_NOINIT_ATTR bool     g_x25519_ready;
 
-RTC_DATA_ATTR PeerSession peers[MAX_PEERS];
-RTC_DATA_ATTR uint8_t     g_policy           = POLICY_MANUAL;
-RTC_DATA_ATTR uint32_t    g_blocklist[BLOCKLIST_MAX];
-RTC_DATA_ATTR uint8_t     g_blocklist_count  = 0;
-RTC_DATA_ATTR uint32_t    g_whitelist[WHITELIST_MAX];
-RTC_DATA_ATTR uint8_t     g_whitelist_count  = 0;
-RTC_DATA_ATTR uint32_t    g_rtc_magic        = 0;
+RTC_NOINIT_ATTR PeerSession peers[MAX_PEERS];
+RTC_NOINIT_ATTR uint8_t     g_policy;
+RTC_NOINIT_ATTR uint32_t    g_blocklist[BLOCKLIST_MAX];
+RTC_NOINIT_ATTR uint8_t     g_blocklist_count;
+RTC_NOINIT_ATTR uint32_t    g_whitelist[WHITELIST_MAX];
+RTC_NOINIT_ATTR uint8_t     g_whitelist_count;
+RTC_NOINIT_ATTR uint32_t    g_rtc_magic;
+RTC_NOINIT_ATTR uint64_t    g_rtcClockCheckpoint;
 
 uint32_t myID = 0;
 SemaphoreHandle_t stateMutex = nullptr;
@@ -309,6 +319,25 @@ QueueHandle_t     bleRxQueue = nullptr;
 TaskHandle_t      radioTaskHandle = nullptr;
 TaskHandle_t      bleTaskHandle   = nullptr;
 TaskHandle_t      wifiTaskHandle  = nullptr;
+
+enum class RadioSleepState : uint32_t { Running, Requested, Parked, Failed };
+static std::atomic<RadioSleepState> g_radioSleepState{RadioSleepState::Running};
+static std::atomic<bool> g_radioRestartRequested{false};
+static std::atomic<bool> g_sleepQuiescing{false};
+static std::atomic<bool> g_bleCentralBusy{false};
+
+class SleepStateLock {
+public:
+    SleepStateLock() : locked(stateMutex && xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) == pdTRUE) {}
+    ~SleepStateLock() { if (locked) xSemaphoreGiveRecursive(stateMutex); }
+    explicit operator bool() const { return locked; }
+
+    SleepStateLock(const SleepStateLock&) = delete;
+    SleepStateLock& operator=(const SleepStateLock&) = delete;
+
+private:
+    bool locked;
+};
 
 Adafruit_SSD1306  oled(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
 AsyncWebServer    server(80);
@@ -326,7 +355,7 @@ volatile uint32_t foreign_packets_count = 0;
 volatile uint32_t crc_error_count       = 0;
 volatile uint8_t  interference_level    = 1;
 
-unsigned long lastActivity = 0;
+std::atomic<uint32_t> lastActivity{0};
 unsigned long g_plaintextWarnUntil = 0;
 
 bool g_loraReady = false;
@@ -361,6 +390,54 @@ static uint8_t s_onionPlain[ONION_BUF];
 // 6. UTILITY
 // ============================================================================
 static inline uint32_t nowMs() { return millis(); }
+
+// ESP32-S3's RTC-backed system time continues while millis() restarts at wake.
+static uint64_t peerClockMs() {
+    timeval tv = {};
+    if (gettimeofday(&tv, nullptr) != 0 || tv.tv_sec < 0) return 0;
+    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static void restorePeerSessions(uint64_t now) {
+    const bool clockContinued = now && now >= g_rtcClockCheckpoint;
+    for (auto& peer : peers) {
+        if (peer.state != PEER_ESTABLISHED || !clockContinued || !peer.last_activity ||
+            peer.last_activity > now || now - peer.last_activity >= PEER_SESSION_TIMEOUT_MS) {
+            peer = {};
+        } else if (now - peer.last_activity >= LASTSEEN_RESET_MS) {
+            peer.lastSeenProto = PROTO_LORA;
+        }
+    }
+}
+
+static void restoreRtcState(esp_reset_reason_t reason) {
+    const uint64_t now = peerClockMs();
+    const bool retained = (reason == ESP_RST_DEEPSLEEP || reason == ESP_RST_SW) && g_rtc_magic == RTC_MAGIC &&
+                          g_policy <= POLICY_HYBRID && g_blocklist_count <= BLOCKLIST_MAX &&
+                          g_whitelist_count <= WHITELIST_MAX;
+    if (retained) {
+        restorePeerSessions(now);
+        Serial.println("[BOOT] RTC warm: identity restored, peer lifetimes checked");
+    } else {
+        memset(peers, 0, sizeof(peers));
+        memset(g_kyber_pk, 0, sizeof(g_kyber_pk));
+        memset(g_kyber_sk, 0, sizeof(g_kyber_sk));
+        memset(g_x25519_pk, 0, sizeof(g_x25519_pk));
+        memset(g_x25519_sk, 0, sizeof(g_x25519_sk));
+        memset(g_blocklist, 0, sizeof(g_blocklist));
+        memset(g_whitelist, 0, sizeof(g_whitelist));
+        g_myID = 0;
+        g_sessionCounter = 0;
+        g_policy = POLICY_MANUAL;
+        g_blocklist_count = 0;
+        g_whitelist_count = 0;
+        g_kyber_ready = false;
+        g_x25519_ready = false;
+        g_rtc_magic = RTC_MAGIC;
+        Serial.println("[BOOT] RTC cold: state initialized");
+    }
+    g_rtcClockCheckpoint = now;
+}
 
 static uint8_t DynamicFEC(uint8_t lvl) {
     if (lvl <= 2) return 5;
@@ -711,14 +788,14 @@ static PeerSession* peerAlloc() {
     for (int i = 0; i < MAX_PEERS; i++)
         if (peers[i].state == PEER_NONE) return &peers[i];
     int best = -1;
-    unsigned long bestT = ULONG_MAX;
+    uint64_t bestTime = UINT64_MAX;
     for (int i = 0; i < MAX_PEERS; i++) {
         if (peers[i].state == PEER_ESTABLISHED) continue;
-        if (peers[i].last_activity < bestT) { bestT = peers[i].last_activity; best = i; }
+        if (peers[i].last_activity < bestTime) { bestTime = peers[i].last_activity; best = i; }
     }
     if (best >= 0) return &peers[best];
     for (int i = 0; i < MAX_PEERS; i++)
-        if (peers[i].last_activity < bestT) { bestT = peers[i].last_activity; best = i; }
+        if (peers[i].last_activity < bestTime) { bestTime = peers[i].last_activity; best = i; }
     return best >= 0 ? &peers[best] : nullptr;
 }
 
@@ -729,7 +806,7 @@ static PeerSession* peerGetOrCreate(uint32_t id) {
     if (!slot) return nullptr;
     memset(slot, 0, sizeof(PeerSession));
     slot->peerID = id;
-    slot->last_activity = nowMs();
+    slot->last_activity = peerClockMs();
     slot->lastSeenProto = PROTO_LORA;
     return slot;
 }
@@ -817,9 +894,17 @@ static void pendingFree(uint32_t id) {
 
 static void peersSweep() {
     if (xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) != pdTRUE) return;
-    unsigned long t = nowMs();
+    const uint32_t uptime = nowMs();
+    const uint64_t t = peerClockMs();
+    const bool validClock = t && t >= g_rtcClockCheckpoint;
+    g_rtcClockCheckpoint = t;
     for (int i = 0; i < MAX_PEERS; i++) {
         if (peers[i].state == PEER_NONE) continue;
+        if (!validClock || !peers[i].last_activity || peers[i].last_activity > t) {
+            pendingFree(peers[i].peerID);
+            peers[i] = {};
+            continue;
+        }
 
         // Reset lastSeenProto se inattivo da troppo (peer potrebbe essere su altro proto)
         if ((t - peers[i].last_activity) > LASTSEEN_RESET_MS
@@ -827,7 +912,7 @@ static void peersSweep() {
             peers[i].lastSeenProto = PROTO_LORA;
         }
 
-        if (peers[i].state == PEER_ESTABLISHED && (t - peers[i].last_activity > 30UL * 60UL * 1000UL)) {
+        if (peers[i].state == PEER_ESTABLISHED && (t - peers[i].last_activity >= PEER_SESSION_TIMEOUT_MS)) {
             memset(&peers[i], 0, sizeof(PeerSession));
         }
         if ((peers[i].state == PEER_PENDING_IN || peers[i].state == PEER_PENDING_OUT)
@@ -837,7 +922,7 @@ static void peersSweep() {
         }
     }
     for (int i = 0; i < PENDING_MAX; i++) {
-        if (g_pending[i].active && (t - g_pending[i].since > PENDING_TIMEOUT))
+        if (g_pending[i].active && (uptime - g_pending[i].since > PENDING_TIMEOUT))
             memset(&g_pending[i], 0, sizeof(PendingPeer));
     }
     xSemaphoreGiveRecursive(stateMutex);
@@ -1041,6 +1126,7 @@ static void radioTransmitBlocking(const GPacket& p) {
 }
 
 static bool enqueueTx(const GPacket& p) {
+    if (!txQueue || g_sleepQuiescing.load()) return false;
     TxRequest r; r.packet = p;
     return xQueueSend(txQueue, &r, pdMS_TO_TICKS(500)) == pdTRUE;
 }
@@ -1050,17 +1136,35 @@ static void handleReceivedPacketFromProto(GPacket& p, ProtoType src);
 static void radioTask(void*) {
     TxRequest req;
     for (;;) {
-        while (xQueueReceive(txQueue, &req, 0) == pdTRUE)
-            radioTransmitBlocking(req.packet);
-
-        GPacket p;
-        int st = radio.receive((uint8_t*)&p, sizeof(GPacket), 100);
-        if (st == RADIOLIB_ERR_NONE) {
-            if (p.stx == STX_BYTE && p.etx == ETX_BYTE && p.version == G_VERSION)
-                handleReceivedPacketFromProto(p, PROTO_LORA);
-            else crc_error_count++;
-        } else if (st == RADIOLIB_ERR_CRC_MISMATCH) {
-            crc_error_count++;
+        const RadioSleepState sleepState = g_radioSleepState.load();
+        if (sleepState == RadioSleepState::Requested) {
+            // startReceive() uses continuous RX and routes RX_DONE to DIO1.
+            // If a packet has just arrived, resume normal processing instead of clearing its IRQ.
+            const bool parked = g_loraReady && txQueue && !uxQueueMessagesWaiting(txQueue) &&
+                                digitalRead(RADIO_DIO1_PIN) == LOW && radio.startReceive() == RADIOLIB_ERR_NONE;
+            RadioSleepState expected = RadioSleepState::Requested;
+            g_radioSleepState.compare_exchange_strong(expected, parked ? RadioSleepState::Parked : RadioSleepState::Failed);
+        } else if (sleepState == RadioSleepState::Running) {
+            if (g_radioRestartRequested.exchange(false)) {
+                int st = radio.standby();
+                if (st == RADIOLIB_ERR_NONE) st = radio.startReceive();
+                Serial.printf("[RADIO] restart RX: %d\n", st);
+            }
+            if (g_loraReady && digitalRead(RADIO_DIO1_PIN) == HIGH) {
+                GPacket p = {};
+                const size_t len = radio.getPacketLength();
+                const int st = radio.readData((uint8_t*)&p, sizeof(GPacket));
+                if (st == RADIOLIB_ERR_NONE && len == sizeof(GPacket) &&
+                    p.stx == STX_BYTE && p.etx == ETX_BYTE && p.version == G_VERSION) {
+                    SleepStateLock state;
+                    if (state) handleReceivedPacketFromProto(p, PROTO_LORA);
+                } else {
+                    ++crc_error_count;
+                    if (st != RADIOLIB_ERR_NONE) radio.startReceive();
+                }
+            }
+            if (g_loraReady && txQueue && !g_sleepQuiescing.load() && xQueueReceive(txQueue, &req, 0) == pdTRUE)
+                radioTransmitBlocking(req.packet);
         }
         recalcInterference();
         vTaskDelay(pdMS_TO_TICKS(2));
@@ -1098,8 +1202,9 @@ static void wifiDataTick() {
     GPacket p;
     int n = g_udp.read((char*)&p, sizeof(GPacket));
     if (n == (int)sizeof(GPacket) &&
-        p.stx == STX_BYTE && p.etx == ETX_BYTE && p.version == G_VERSION) {
-        if (p.senderID != myID) handleReceivedPacketFromProto(p, PROTO_WIFI);
+        p.stx == STX_BYTE && p.etx == ETX_BYTE && p.version == G_VERSION && p.senderID != myID) {
+        SleepStateLock state;
+        if (state) handleReceivedPacketFromProto(p, PROTO_WIFI);
     }
 }
 
@@ -1175,7 +1280,7 @@ class QorlynBleServerCB : public BLEServerCallbacks {
     void onDisconnect(BLEServer*) override {
         g_bleCentralConnected = false;
         Serial.println("[BLE] central disconnected");
-        BLEDevice::startAdvertising();
+        if (!g_sleepQuiescing.load()) BLEDevice::startAdvertising();
     }
 };
 
@@ -1209,10 +1314,17 @@ static void bleCentralNotifyCB(BLERemoteCharacteristic* c, uint8_t* data, size_t
 }
 
 static void bleCentralScanTask(void*) {
+    struct CentralOperation {
+        CentralOperation() { g_bleCentralBusy.store(true); }
+        ~CentralOperation() { g_bleCentralBusy.store(false); }
+    };
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(BLE_SCAN_INTERVAL_MS));
         if (!g_btReady) continue;
         if (!g_bleScanEnabled) continue;
+        if (g_sleepQuiescing.load()) continue;
+        CentralOperation operation;
+        if (g_sleepQuiescing.load()) continue;
 
         int active = 0;
         for (int i = 0; i < BLE_MAX_CENTRALS; i++) if (g_bleCentrals[i].active) active++;
@@ -1310,6 +1422,7 @@ static uint8_t  s_bleRxBuf[sizeof(GPacket) * 2];
 static size_t   s_bleRxLen = 0;
 
 static void bleHandleIncoming(const uint8_t* data, size_t len) {
+    if (!bleRxQueue || g_sleepQuiescing.load()) return;
     if (len == sizeof(GPacket)) {
         GPacket p;
         memcpy(&p, data, sizeof(GPacket));
@@ -1747,8 +1860,8 @@ static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t 
     PeerSession* ps = peerFind(remoteID);
     if (ps && ps->state == PEER_ESTABLISHED) return;
 
-    unsigned long t = nowMs();
-    if (ps && (t - ps->last_request_time < REQUEST_MIN_INTERVAL)) return;
+    const uint64_t t = peerClockMs();
+    if (ps && ps->last_request_time && t >= ps->last_request_time && t - ps->last_request_time < REQUEST_MIN_INTERVAL) return;
 
     if (!ps) {
         ps = peerGetOrCreate(remoteID);
@@ -1764,7 +1877,7 @@ static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t 
     pp->active = true;
     pp->peerID = remoteID;
     memcpy(pp->pk, data, KYBER_PK_SIZE);
-    pp->since = t;
+    pp->since = nowMs();
 
     bool accept = false;
     switch (g_policy) {
@@ -1807,7 +1920,7 @@ static void handleKeyExchangeCiphertext(const uint8_t* data, uint16_t len, uint3
     ps->state = PEER_ESTABLISHED;
     ps->tx_seq = 1;
     ps->last_rx_seq = 0;
-    ps->last_activity = nowMs();
+    ps->last_activity = peerClockMs();
     ps->lastSeenProto = g_lastRxProto;
     Serial.printf("[KYBER] ESTABLISHED with %08X\n", remoteID);
     updateUI("SECURE", "sessione attiva");
@@ -1842,8 +1955,8 @@ static bool initiateHandshake(uint32_t target) {
         pendingFree(target);
     }
     ps->state = PEER_PENDING_OUT;
-    ps->last_activity = nowMs();
-    ps->last_request_time = nowMs();
+    ps->last_activity = peerClockMs();
+    ps->last_request_time = ps->last_activity;
 
     kyberEnsureKeypair();
     Serial.printf("[KYBER] init -> %08X\n", target);
@@ -1864,7 +1977,7 @@ static bool peerAcceptPending(uint32_t peerID) {
     ps->state = PEER_ESTABLISHED;
     ps->tx_seq = 1;
     ps->last_rx_seq = 0;
-    ps->last_activity = nowMs();
+    ps->last_activity = peerClockMs();
     pendingFree(peerID);
     outgoingStart(MSG_KYBER_CIPHERTEXT, peerID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK, true);
     Serial.printf("[KYBER] ACCEPT %08X\n", peerID);
@@ -1930,7 +2043,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
         if (!decryptGCM_AAD(ps->shared_secret, frame, data, len, tmp, outLen)) return;
         if (frame.seq <= ps->last_rx_seq) return;
         ps->last_rx_seq = frame.seq;
-        ps->last_activity = nowMs();
+        ps->last_activity = peerClockMs();
         plain = tmp; plainLen = outLen;
     }
 
@@ -2066,6 +2179,12 @@ static void heartbeatTick() {
 static bool webAuth(AsyncWebServerRequest* r) {
     if (!r->authenticate(WEB_USER, WEB_PASS)) { r->requestAuthentication(); return false; }
     return true;
+}
+
+static bool webAwake(AsyncWebServerRequest* req, const SleepStateLock& state) {
+    if (state && !g_sleepQuiescing.load()) return true;
+    req->send(503, "text/plain", "sleep pending");
+    return false;
 }
 
 static uint8_t parseHops(const String& s, uint32_t* out, uint8_t maxN) {
@@ -2204,11 +2323,15 @@ static String pageMain() {
 static void setupWeb() {
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         lastActivity = nowMs();
         req->send(200, "text/html", pageMain());
     });
     server.on("/approve", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         bool ok = peerAcceptPending(id);
@@ -2216,6 +2339,8 @@ static void setupWeb() {
     });
     server.on("/reject", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         bool ok = peerRejectPending(id);
@@ -2223,12 +2348,16 @@ static void setupWeb() {
     });
     server.on("/forget", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         peerForget(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/block", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         peerForget(id); addBlocklist(id); removeWhitelist(id);
@@ -2236,12 +2365,16 @@ static void setupWeb() {
     });
     server.on("/unblock", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         removeBlocklist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/policy", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("p")) { req->send(400,"text/plain","no p"); return; }
         int v = atoi(req->getParam("p")->value().c_str());
         if (v < 0 || v > 3) { req->send(400,"text/plain","bad"); return; }
@@ -2250,6 +2383,8 @@ static void setupWeb() {
     });
     server.on("/wl_add", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         if (isBlocked(id)) { req->send(400,"text/plain","blocked"); return; }
@@ -2258,12 +2393,16 @@ static void setupWeb() {
     });
     server.on("/wl_del", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         removeWhitelist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/send", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        SleepStateLock state;
+        if (!webAwake(req, state)) return;
         lastActivity = nowMs();
         if (!req->hasParam("type", true) || !req->hasParam("target", true)) {
             req->send(400,"text/plain","param"); return;
@@ -2486,11 +2625,8 @@ static void serialProcessLine(const char* line) {
             break;
         }
         case 'R': {
-            Serial.println(F("[RADIO] re-init"));
-            radio.standby();
-            delay(50);
-            radio.startReceive();
-            Serial.println(F("[RADIO] ok"));
+            g_radioRestartRequested.store(true);
+            Serial.println(F("[RADIO] restart RX requested"));
             break;
         }
         case 'p': {
@@ -2560,25 +2696,115 @@ static void serialTick() {
 // ============================================================================
 // 28. SLEEP
 // ============================================================================
+static bool sleepWorkPending() {
+    if (g_radioRestartRequested.load() || (txQueue && uxQueueMessagesWaiting(txQueue)) ||
+        (bleRxQueue && uxQueueMessagesWaiting(bleRxQueue))) return true;
+    for (const auto& message : outgoing) if (message.active) return true;
+    for (const auto& tracker : g_onionTrackers) if (tracker.active) return true;
+    for (const auto& pending : g_pending) if (pending.active) return true;
+    return false;
+}
+
+static bool canEnterSleep() {
+    return nowMs() - lastActivity.load() >= SLEEP_IDLE_MS && digitalRead(BUTTON_PIN) == HIGH && !sleepWorkPending();
+}
+
+static bool parkRadioForSleep() {
+    if (!g_loraReady || !radioTaskHandle) return false;
+    g_radioSleepState.store(RadioSleepState::Requested);
+    const uint32_t started = nowMs();
+    do {
+        const RadioSleepState state = g_radioSleepState.load();
+        if (state == RadioSleepState::Parked) return true;
+        if (state == RadioSleepState::Failed) return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    } while (nowMs() - started < RADIO_PARK_TIMEOUT_MS);
+    return false;
+}
+
+static void resumeRadioAfterSleepAbort() {
+    g_radioSleepState.store(RadioSleepState::Running);
+    g_sleepQuiescing.store(false);
+}
+
+static bool armWakeSources() {
+    const gpio_num_t radioCs = (gpio_num_t)LORA_CS;
+    const gpio_num_t radioReset = (gpio_num_t)LORA_RST;
+    if (rtc_gpio_pullup_en(BUTTON_PIN) != ESP_OK || rtc_gpio_pulldown_dis(BUTTON_PIN) != ESP_OK ||
+        esp_sleep_enable_ext0_wakeup(BUTTON_PIN, 0) != ESP_OK ||
+        esp_sleep_enable_ext1_wakeup_io(1ULL << RADIO_DIO1_PIN, ESP_EXT1_WAKEUP_ANY_HIGH) != ESP_OK ||
+        esp_sleep_enable_timer_wakeup(SLEEP_TIMER_US) != ESP_OK ||
+        gpio_set_level(radioCs, 1) != ESP_OK || gpio_set_level(radioReset, 1) != ESP_OK ||
+        gpio_hold_en(radioCs) != ESP_OK || gpio_hold_en(radioReset) != ESP_OK) {
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+        gpio_hold_dis(radioCs);
+        gpio_hold_dis(radioReset);
+        return false;
+    }
+    gpio_deep_sleep_hold_en();
+    return true;
+}
+
 static void enterSleep() {
+    static uint32_t lastAttempt = 0;
+    {
+        SleepStateLock state;
+        if (!state || !g_loraReady || nowMs() - lastAttempt < 1000 || !canEnterSleep()) return;
+        lastAttempt = nowMs();
+        g_sleepQuiescing.store(true);
+    }
+    if (g_bleCentralBusy.load() || !parkRadioForSleep()) {
+        resumeRadioAfterSleepAbort();
+        return;
+    }
     updateUI("SLEEP", "bye");
     delay(200);
+    {
+        SleepStateLock state;
+        if (!state || !canEnterSleep() || digitalRead(RADIO_DIO1_PIN) == HIGH) {
+            resumeRadioAfterSleepAbort();
+            return;
+        }
+        if (!armWakeSources()) {
+            Serial.println("[SLEEP] wake source setup failed");
+            resumeRadioAfterSleepAbort();
+            return;
+        }
+        g_rtcClockCheckpoint = peerClockMs();
+    }
+    Serial.println("[SLEEP] armed: GPIO0 LOW, GPIO14 HIGH, timer 60s");
+    Serial.flush();
     oled.ssd1306_command(SSD1306_DISPLAYOFF);
     server.end();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
-    BLEDevice::deinit(true);
-    esp_sleep_enable_ext0_wakeup(BUTTON_PIN, 0);
-    esp_sleep_enable_ext1_wakeup((1ULL << RADIO_DIO1_PIN), ESP_EXT1_WAKEUP_ANY_HIGH);
-    esp_sleep_enable_timer_wakeup(60ULL * 1000000ULL);
+    if (g_btReady) BLEDevice::deinit(true);
     esp_deep_sleep_start();
+}
+
+static void releaseWakePins() {
+    const gpio_num_t radioCs = (gpio_num_t)LORA_CS;
+    const gpio_num_t radioReset = (gpio_num_t)LORA_RST;
+    gpio_set_level(radioCs, 1);
+    gpio_set_level(radioReset, 1);
+    gpio_set_direction(radioCs, GPIO_MODE_OUTPUT);
+    gpio_set_direction(radioReset, GPIO_MODE_OUTPUT);
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(radioCs);
+    gpio_hold_dis(radioReset);
+    rtc_gpio_hold_dis(BUTTON_PIN);
+    rtc_gpio_hold_dis(RADIO_DIO1_PIN);
+    rtc_gpio_deinit(BUTTON_PIN);
+    rtc_gpio_deinit(RADIO_DIO1_PIN);
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
+    pinMode(RADIO_DIO1_PIN, INPUT);
 }
 
 static void printWakeReason() {
     esp_sleep_wakeup_cause_t r = esp_sleep_get_wakeup_cause();
     switch (r) {
         case ESP_SLEEP_WAKEUP_EXT0:  Serial.println("[BOOT] wake: button"); break;
-        case ESP_SLEEP_WAKEUP_EXT1:  Serial.println("[BOOT] wake: LoRa DIO1"); break;
+        case ESP_SLEEP_WAKEUP_EXT1:  Serial.println("[BOOT] wake: LoRa DIO1 (retry trigger packet)"); break;
         case ESP_SLEEP_WAKEUP_TIMER: Serial.println("[BOOT] wake: timer"); break;
         default: Serial.printf("[BOOT] wake: %d\n", r); break;
     }
@@ -2600,7 +2826,8 @@ static bool setupRadio() {
     radio.setCRC(true);
     radio.setOutputPower(10);
     delay(50);
-    radio.startReceive();
+    st = radio.startReceive();
+    if (st != RADIOLIB_ERR_NONE) { Serial.printf("[RADIO] RX err=%d\n", st); return false; }
     g_loraReady = true;
     Serial.println("[RADIO] ready");
     return true;
@@ -2627,7 +2854,7 @@ static void setupOLED() {
 // ============================================================================
 static void mainTask(void*) {
     for (;;) {
-        if (nowMs() - lastActivity > 10UL * 60UL * 1000UL) enterSleep();
+        if (nowMs() - lastActivity.load() >= SLEEP_IDLE_MS) enterSleep();
 
         // Processa pacchetti BLE ricevuti (dequeued dalle callback NimBLE)
         GPacket bp;
@@ -2663,25 +2890,13 @@ static void mainTask(void*) {
 }
 
 void setup() {
+    releaseWakePins();
     Serial.begin(115200);
     delay(300);
     Serial.println("\n=== Qorlyn ===");
     Serial.printf("GPacket=%u Peer=%u\n", (unsigned)sizeof(GPacket), (unsigned)sizeof(PeerSession));
 
-    // Distinzione cold boot vs warm reset via RTC magic
-    if (g_rtc_magic != RTC_MAGIC) {
-        Serial.println("[BOOT] cold boot: reset completo RTC");
-        memset(peers, 0, sizeof(peers));
-        g_sessionCounter = 0;
-        g_policy = POLICY_MANUAL;
-        g_blocklist_count = 0;
-        g_whitelist_count = 0;
-        g_kyber_ready = false;
-        g_x25519_ready = false;
-        g_rtc_magic = RTC_MAGIC;
-    } else {
-        Serial.println("[BOOT] warm reset: stato RTC preservato");
-    }
+    restoreRtcState(esp_reset_reason());
 
     myID = g_myID ? g_myID : generateDeviceID();
     g_myID = myID;
@@ -2701,9 +2916,6 @@ void setup() {
     printWakeReason();
     if (!setupRadio()) updateUI("ERROR", "radio fail");
 
-    xTaskCreatePinnedToCore(radioTask, "radio", 8192, nullptr, 2, &radioTaskHandle, 1);
-    xTaskCreatePinnedToCore(mainTask, "main", 16384, nullptr, 2, nullptr, 1);
-
     if (!g_kyber_ready) kyberEnsureKeypair();
     x25519EnsureKeypair();
 
@@ -2713,6 +2925,8 @@ void setup() {
 
     lastActivity = nowMs();
     updateUI("READY", policyName(g_policy));
+    xTaskCreatePinnedToCore(radioTask, "radio", 8192, nullptr, 2, &radioTaskHandle, 1);
+    xTaskCreatePinnedToCore(mainTask, "main", 16384, nullptr, 2, nullptr, 1);
     Serial.println("[BOOT] pronto. digita '?' per i comandi");
 }
 
