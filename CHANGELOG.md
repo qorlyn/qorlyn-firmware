@@ -31,6 +31,8 @@ Versioning follows [Semantic Versioning](https://semver.org/lang/it/). ## [Unrel
 - Direct chat and SOS require successful encryption in the serial interface and Web UI. Public broadcast chat remains available.
 
 ### Fixed
+- Lost transport acknowledgements now trigger fragment retries without delivering the same message twice.
+- Direct and onion sends report queue acceptance, transport failures, timeouts and acknowledgement separately.
 - Boot loop caused by `OLED_PWR=32` conflicting with octal PSRAM
 - `assert failed: tcp_alloc` crash during AsyncWebServer initialization
 - `mbedtls_md5_starts_ret` undeclared (renamed in mbedtls 3.x)

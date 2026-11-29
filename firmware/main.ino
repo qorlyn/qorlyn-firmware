@@ -105,7 +105,10 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define ACK_TIMEOUT_MS       3000
 #define ACK_MAX_RETRIES      3
 #define RX_SLOT_COUNT        4
+#define RX_RECEIPT_COUNT     24
+#define RX_RECEIPT_TIMEOUT   (ACK_TIMEOUT_MS * (ACK_MAX_RETRIES + 2UL))
 #define RX_SESSION_TIMEOUT   120000UL
+#define RELAY_DEDUP_MS       (ACK_TIMEOUT_MS / 2)
 #define HEARTBEAT_INTERVAL_MS 30000UL
 #define LASTSEEN_RESET_MS    60000UL
 #define STA_RETRY_INTERVAL_MS 60000UL
@@ -126,7 +129,7 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define ONION_INNER_HDR      8
 #define ONION_MAX_PAYLOAD    (MAX_MESSAGE_BYTES - ONION_LAYER_OVERHEAD * ONION_MAX_HOPS - ONION_INNER_HDR)
 #define ONION_TRACKER_SIZE   4
-#define ONION_TRACKER_TTL    60000UL
+#define ONION_TRACKER_TTL    (RX_RECEIPT_TIMEOUT * (ONION_MAX_HOPS + 2UL))
 
 // WiFi
 #define WIFI_SSID_PREFIX     "QORLYN-"
@@ -174,7 +177,19 @@ enum GMessageType : uint8_t {
 };
 
 enum class SendMode : uint8_t { Encrypted, EmergencyPlaintext, Broadcast };
-enum class SendResult : uint8_t { Accepted, InvalidTarget, Blocked, NoSession, TooLong, EncryptionFailed, Unavailable };
+enum class SendResult : uint8_t { Accepted, InvalidTarget, Blocked, NoSession, TooLong, EncryptionFailed, QueueFull, Unavailable };
+enum class DeliveryKind : uint8_t { Direct, Broadcast, OnionHop, OnionEndToEnd };
+enum class DeliveryState : uint8_t { Pending, SentToTransport, Acknowledged, TransportFailed, TimedOut };
+enum class ReceiveResult : uint8_t { Accepted, RetryLater, Rejected };
+
+struct DeliveryEvent {
+    DeliveryKind kind;
+    DeliveryState state;
+    uint32_t target;
+    uint32_t id;
+};
+
+static void reportDelivery(DeliveryKind kind, DeliveryState state, uint32_t target, uint32_t id);
 
 enum PacketFlags : uint8_t {
     FLAG_ENCRYPTED      = 0x01,
@@ -248,26 +263,41 @@ struct PeerSession {
 struct IncomingMessage {
     bool     active;
     uint32_t senderID;
+    uint32_t targetID;
     uint16_t sessionID;
+    uint8_t  msgType;
+    uint8_t  flags;
     uint8_t  totalFrames;
     uint8_t  frameMask;
+    uint8_t  completionFrame;
+    uint16_t frameLens[MAX_FRAMES];
     uint16_t totalPayloadLen;
+    uint32_t encryptedSeq;
+    uint32_t encryptedTimestamp;
     uint8_t  data[MAX_MESSAGE_BYTES];
     unsigned long lastUpdate;
 };
 
 struct OutgoingMessage {
     bool     active;
-    uint32_t targetID;
-    uint16_t sessionID;
-    uint8_t  msgType;
-    uint8_t  flags;
+    bool     started;
+    uint32_t order;
     uint8_t  totalFrames;
     uint8_t  ackedMask;
+    uint8_t  submittedMask;
     uint8_t  retries;
-    uint16_t frameLens[MAX_FRAMES];
-    uint8_t  frameData[MAX_FRAMES][FRAME_PAYLOAD];
+    GPacket  frames[MAX_FRAMES];
     unsigned long lastSend;
+};
+
+struct RelayReceipt {
+    bool     valid;
+    uint32_t senderID;
+    uint32_t targetID;
+    uint16_t sessionID;
+    uint8_t  frameIdx;
+    uint8_t  msgType;
+    unsigned long forwardedAt;
 };
 
 struct TxRequest { GPacket packet; };
@@ -333,11 +363,13 @@ WiFiUDP           g_udp;
 
 PendingPeer      g_pending[PENDING_MAX];
 IncomingMessage  rxSlots[RX_SLOT_COUNT];
+IncomingMessage  rxReceipts[RX_RECEIPT_COUNT];
 OutgoingMessage  outgoing[MAX_OUTGOING];
+uint32_t nextOutgoingOrder;
 OnionTracker     g_onionTrackers[ONION_TRACKER_SIZE];
 
-uint32_t dedupCache[CACHE_SIZE] = {0};
-uint8_t  dedupIdx = 0;
+RelayReceipt relayReceipts[CACHE_SIZE];
+uint8_t relayReceiptIdx = 0;
 
 volatile uint32_t foreign_packets_count = 0;
 volatile uint32_t crc_error_count       = 0;
@@ -474,11 +506,17 @@ static void updateUI(const char* status, const char* info, float rssi = 0, float
 // ============================================================================
 // 7. DEDUP
 // ============================================================================
-static bool dedupCheckAndInsert(uint32_t sender, uint16_t session, uint8_t frameIdx) {
-    uint32_t h = sender ^ ((uint32_t)session << 13) ^ ((uint32_t)frameIdx * 2654435761u);
-    for (int i = 0; i < CACHE_SIZE; i++) if (dedupCache[i] == h) return true;
-    dedupCache[dedupIdx] = h;
-    dedupIdx = (dedupIdx + 1) % CACHE_SIZE;
+static bool relaySeenRecently(const GPacket& p) {
+    const unsigned long now = nowMs();
+    for (auto& receipt : relayReceipts) {
+        if (!receipt.valid || receipt.senderID != p.senderID || receipt.targetID != p.targetID ||
+            receipt.sessionID != p.sessionID || receipt.frameIdx != p.frameIdx || receipt.msgType != p.msgType) continue;
+        if (now - receipt.forwardedAt < RELAY_DEDUP_MS) return true;
+        receipt.forwardedAt = now;
+        return false;
+    }
+    relayReceipts[relayReceiptIdx] = {true, p.senderID, p.targetID, p.sessionID, p.frameIdx, p.msgType, now};
+    relayReceiptIdx = (relayReceiptIdx + 1) % CACHE_SIZE;
     return false;
 }
 
@@ -897,99 +935,171 @@ static void outgoingFree(OutgoingMessage* o) { if (o) memset(o, 0, sizeof(Outgoi
 static bool transmitFrame(GPacket& p);
 static bool enqueueTx(const GPacket& p);
 
-static bool sendFrameOfOutgoing(OutgoingMessage* o, uint8_t idx) {
-    GPacket p;
-    buildHeader(p, (GMessageType)o->msgType, o->targetID,
-                o->totalFrames, idx, o->frameLens[idx], o->flags,
-                o->sessionID, g_sessionCounter++, DEFAULT_TTL);
-    memcpy(p.payload, o->frameData[idx], o->frameLens[idx]);
-    transmitFrame(p);
-    return true;
+static uint8_t frameMaskFor(uint8_t count) {
+    return (1u << count) - 1;
 }
 
-static bool outgoingStart(GMessageType type, uint32_t target,
-                          const uint8_t* data, uint16_t len,
-                          uint8_t extraFlags, bool needAck = true) {
-    OutgoingMessage* o = outgoingAlloc();
-    if (!o) { Serial.println("[TX] outgoing full"); return false; }
-    if (len > MAX_MESSAGE_BYTES) { Serial.println("[TX] msg too long"); return false; }
-    uint8_t totalFrames = (len == 0) ? 1 : ((len + FRAME_PAYLOAD - 1) / FRAME_PAYLOAD);
-
-    memset(o, 0, sizeof(OutgoingMessage));
-    o->active = true;
-    o->targetID = target;
-    o->sessionID = ++g_sessionCounter;
-    o->msgType = (uint8_t)type;
-    o->flags = extraFlags;
-    if (target == BROADCAST_ID) o->flags |= FLAG_BROADCAST;
-    else if (needAck) o->flags |= FLAG_ACK_REQ;
-    o->totalFrames = totalFrames;
-    o->retries = 0;
-    for (uint8_t i = 0; i < totalFrames; i++) {
-        uint16_t off = i * FRAME_PAYLOAD;
-        uint16_t l = (len - off > FRAME_PAYLOAD) ? FRAME_PAYLOAD : (len - off);
-        o->frameLens[i] = l;
-        if (data) memcpy(o->frameData[i], data + off, l);
+static void reportOutgoing(const GPacket& p, DeliveryState state) {
+    if (p.msgType == MSG_ONION) {
+        reportDelivery(DeliveryKind::OnionHop, state, p.targetID, p.sessionID);
+    } else if (p.msgType == MSG_CHAT || p.msgType == MSG_SOS_MEDIC) {
+        const DeliveryKind kind = p.targetID == BROADCAST_ID ? DeliveryKind::Broadcast : DeliveryKind::Direct;
+        reportDelivery(kind, state, p.targetID, p.sessionID);
     }
-    for (uint8_t i = 0; i < totalFrames; i++) sendFrameOfOutgoing(o, i);
-    o->lastSend = nowMs();
-    return true;
 }
 
-static void outgoingHandleAck(uint32_t sender, uint16_t session, uint8_t ackMask) {
-    for (int i = 0; i < MAX_OUTGOING; i++) {
-        OutgoingMessage* o = &outgoing[i];
-        if (!o->active || o->sessionID != session || o->targetID != sender) continue;
-        o->ackedMask |= ackMask;
-        uint8_t need = (1u << o->totalFrames) - 1;
-        if ((o->ackedMask & need) == need) outgoingFree(o);
+static bool hasEarlierEncryptedSend(const OutgoingMessage& message) {
+    const GPacket& first = message.frames[0];
+    if (!(first.flags & FLAG_ENCRYPTED)) return false;
+    for (const auto& other : outgoing) {
+        if (other.active && (other.frames[0].flags & FLAG_ENCRYPTED) && other.frames[0].targetID == first.targetID &&
+            (int32_t)(other.order - message.order) < 0) return true;
+    }
+    return false;
+}
+
+static void outgoingSubmit(OutgoingMessage& message, uint8_t mask) {
+    for (uint8_t index = 0; index < message.totalFrames; index++) {
+        const uint8_t bit = 1u << index;
+        if (!(mask & bit)) continue;
+        // Routing may change, but retries retain the original authenticated fields and payload.
+        GPacket packet = message.frames[index];
+        if (transmitFrame(packet)) message.submittedMask |= bit;
+    }
+    message.started = true;
+    message.lastSend = nowMs();
+}
+
+static void outgoingActivate(OutgoingMessage& message, uint8_t totalFrames) {
+    message.active = true;
+    message.order = nextOutgoingOrder++;
+    message.totalFrames = totalFrames;
+    reportOutgoing(message.frames[0], DeliveryState::Pending);
+    if (!hasEarlierEncryptedSend(message)) outgoingSubmit(message, frameMaskFor(totalFrames));
+}
+
+static SendResult outgoingStartPacket(const GPacket& packet) {
+    OutgoingMessage* message = outgoingAlloc();
+    if (!message) return SendResult::QueueFull;
+    message->frames[0] = packet;
+    outgoingActivate(*message, 1);
+    return SendResult::Accepted;
+}
+
+static SendResult outgoingStart(GMessageType type, uint32_t target,
+                                const uint8_t* data, uint16_t len,
+                                uint8_t extraFlags, bool needAck = true) {
+    if (len > MAX_MESSAGE_BYTES) return SendResult::TooLong;
+    const bool reliable = target != BROADCAST_ID && needAck;
+    OutgoingMessage* message = reliable ? outgoingAlloc() : nullptr;
+    if (reliable && !message) return SendResult::QueueFull;
+
+    uint8_t flags = extraFlags;
+    if (target == BROADCAST_ID) flags |= FLAG_BROADCAST;
+    else if (reliable) flags |= FLAG_ACK_REQ;
+    const uint16_t session = ++g_sessionCounter;
+    const uint8_t totalFrames = len == 0 ? 1 : (len + FRAME_PAYLOAD - 1) / FRAME_PAYLOAD;
+    bool submitted = true;
+    GPacket packet;
+    for (uint8_t index = 0; index < totalFrames; index++) {
+        const uint16_t offset = index * FRAME_PAYLOAD;
+        const uint16_t payloadLen = min<uint16_t>(FRAME_PAYLOAD, len - offset);
+        buildHeader(packet, type, target, totalFrames, index, payloadLen, flags, session, ++g_sessionCounter);
+        if (payloadLen) memcpy(packet.payload, data + offset, payloadLen);
+        if (message) message->frames[index] = packet;
+        else if (!transmitFrame(packet)) submitted = false;
+    }
+    if (message) outgoingActivate(*message, totalFrames);
+    else reportOutgoing(packet, submitted ? DeliveryState::SentToTransport : DeliveryState::TransportFailed);
+    return submitted ? SendResult::Accepted : SendResult::Unavailable;
+}
+
+static void outgoingHandleAck(const GPacket& frame, const uint8_t* data, uint16_t len) {
+    if (frame.targetID != myID || frame.senderID == 0 || frame.senderID == BROADCAST_ID ||
+        frame.totalFrames != 1 || frame.frameIdx != 0 || len != 4 || data[3] != 0) return;
+    const uint16_t session = (data[0] << 8) | data[1];
+    const uint8_t ackMask = data[2];
+    if (!ackMask) return;
+
+    for (auto& message : outgoing) {
+        if (!message.active || !message.started) continue;
+        const GPacket& first = message.frames[0];
+        if (first.sessionID != session || first.targetID != frame.senderID) continue;
+        if (ackMask & ~message.submittedMask) return;
+        message.ackedMask |= ackMask;
+        if (message.ackedMask == frameMaskFor(message.totalFrames)) {
+            reportOutgoing(first, DeliveryState::Acknowledged);
+            outgoingFree(&message);
+        }
+        return;
     }
 }
 
 static void outgoingTick() {
-    unsigned long t = nowMs();
-    for (int i = 0; i < MAX_OUTGOING; i++) {
-        OutgoingMessage* o = &outgoing[i];
-        if (!o->active) continue;
-        if (t - o->lastSend < ACK_TIMEOUT_MS) continue;
-        if (o->flags & FLAG_NO_RETRY) { outgoingFree(o); continue; }
-        uint8_t need = (1u << o->totalFrames) - 1;
-        uint8_t missing = need & ~o->ackedMask;
-        if (o->retries >= ACK_MAX_RETRIES) { outgoingFree(o); continue; }
-        o->retries++;
-        for (uint8_t f = 0; f < o->totalFrames; f++)
-            if (missing & (1u << f)) sendFrameOfOutgoing(o, f);
-        o->lastSend = t;
+    for (auto& message : outgoing) {
+        if (!message.active) continue;
+        const uint8_t need = frameMaskFor(message.totalFrames);
+        if (!message.started) {
+            if (!hasEarlierEncryptedSend(message)) outgoingSubmit(message, need);
+            continue;
+        }
+        if (nowMs() - message.lastSend < ACK_TIMEOUT_MS) continue;
+        if (message.retries >= ACK_MAX_RETRIES) {
+            const DeliveryState state = message.submittedMask == need ? DeliveryState::TimedOut : DeliveryState::TransportFailed;
+            reportOutgoing(message.frames[0], state);
+            outgoingFree(&message);
+            continue;
+        }
+        ++message.retries;
+        outgoingSubmit(message, need & ~message.ackedMask);
     }
 }
 
 // ============================================================================
 // 13. REASSEMBLY
 // ============================================================================
-static IncomingMessage* rxSlotFor(const GPacket& p, bool create) {
-    for (int i = 0; i < RX_SLOT_COUNT; i++)
-        if (rxSlots[i].active && rxSlots[i].senderID == p.senderID
-            && rxSlots[i].sessionID == p.sessionID) return &rxSlots[i];
-    if (!create) return nullptr;
-    for (int i = 0; i < RX_SLOT_COUNT; i++) {
-        if (!rxSlots[i].active) {
-            memset(&rxSlots[i], 0, sizeof(IncomingMessage));
-            rxSlots[i].active = true;
-            rxSlots[i].senderID = p.senderID;
-            rxSlots[i].sessionID = p.sessionID;
-            rxSlots[i].totalFrames = (p.totalFrames > MAX_FRAMES) ? MAX_FRAMES : p.totalFrames;
-            rxSlots[i].lastUpdate = nowMs();
-            return &rxSlots[i];
-        }
+static bool validFragment(const GPacket& p) {
+    if (p.senderID == 0 || p.senderID == BROADCAST_ID || p.targetID == 0 ||
+        p.totalFrames == 0 || p.totalFrames > MAX_FRAMES || p.frameIdx >= p.totalFrames ||
+        p.payloadLen > FRAME_PAYLOAD) return false;
+    if (p.frameIdx + 1 < p.totalFrames && p.payloadLen != FRAME_PAYLOAD) return false;
+    if (p.totalFrames > 1 && p.payloadLen == 0) return false;
+    if ((p.flags & FLAG_ENCRYPTED) && (p.totalFrames != 1 || p.payloadLen < ENC_OVERHEAD ||
+        p.targetID == BROADCAST_ID || (p.msgType != MSG_CHAT && p.msgType != MSG_SOS_MEDIC))) return false;
+    return true;
+}
+
+static IncomingMessage* rxFind(IncomingMessage* entries, size_t count, const GPacket& p) {
+    for (size_t i = 0; i < count; i++) {
+        auto& entry = entries[i];
+        if (entry.active && entry.senderID == p.senderID && entry.targetID == p.targetID &&
+            entry.sessionID == p.sessionID) return &entry;
     }
     return nullptr;
 }
 
+static IncomingMessage* rxFree(IncomingMessage* entries, size_t count) {
+    for (size_t i = 0; i < count; i++) if (!entries[i].active) return &entries[i];
+    return nullptr;
+}
+
+static bool fragmentMatches(const IncomingMessage& entry, const GPacket& p) {
+    if (entry.msgType != p.msgType || entry.flags != p.flags || entry.totalFrames != p.totalFrames) return false;
+    if ((p.flags & FLAG_ENCRYPTED) && (entry.encryptedSeq != p.seq || entry.encryptedTimestamp != p.timestamp))
+        return false;
+    if (!(entry.frameMask & (1u << p.frameIdx))) return true;
+    return entry.frameLens[p.frameIdx] == p.payloadLen &&
+           memcmp(entry.data + p.frameIdx * FRAME_PAYLOAD, p.payload, p.payloadLen) == 0;
+}
+
 static void rxSlotsSweep() {
-    unsigned long t = nowMs();
-    for (int i = 0; i < RX_SLOT_COUNT; i++)
-        if (rxSlots[i].active && (t - rxSlots[i].lastUpdate) > RX_SESSION_TIMEOUT)
-            memset(&rxSlots[i], 0, sizeof(IncomingMessage));
+    const unsigned long now = nowMs();
+    for (auto& slot : rxSlots) {
+        if (slot.active && now - slot.lastUpdate >= RX_SESSION_TIMEOUT) slot.active = false;
+    }
+    for (auto& receipt : rxReceipts) {
+        if (receipt.active && now - receipt.lastUpdate >= RX_RECEIPT_TIMEOUT) receipt.active = false;
+    }
 }
 
 static bool protoReady(ProtoType p);
@@ -998,49 +1108,78 @@ static bool sendVia(ProtoType proto, const GPacket& p);
 
 // ACK via stesso proto d'ingresso (fix handshake via BLE)
 static void sendAckBitmap(uint32_t target, uint16_t session, uint8_t mask) {
-    if (target == BROADCAST_ID) return;
+    if (!mask || target == BROADCAST_ID) return;
     uint8_t payload[4];
     payload[0] = (session >> 8) & 0xFF;
     payload[1] = session & 0xFF;
     payload[2] = mask;
     payload[3] = 0;
     GPacket p;
-    buildHeader(p, MSG_ACK, target, 1, 0, 4, 0,
-                ++g_sessionCounter, g_sessionCounter++, DEFAULT_TTL);
+    const uint16_t ackSession = ++g_sessionCounter;
+    buildHeader(p, MSG_ACK, target, 1, 0, 4, FLAG_RELAY_OK, ackSession, ++g_sessionCounter);
     memcpy(p.payload, payload, 4);
     ProtoType useProto = (ProtoType)g_lastRxProto;
-    if (!protoReady(useProto)) useProto = selectProtoFor(target);
     p.originProto = (uint8_t)useProto;
-    sendVia(useProto, p);
+    if (!protoReady(useProto) || !sendVia(useProto, p)) transmitFrame(p);
 }
 
-static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len);
+static ReceiveResult processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len);
 
 static void handlePacketReassembly(GPacket& p) {
-    IncomingMessage* slot = rxSlotFor(p, true);
-    if (!slot) return;
-    if (p.frameIdx < MAX_FRAMES) {
-        uint8_t bit = 1u << p.frameIdx;
-        if ((slot->frameMask & bit) == 0) {
-            uint16_t off = p.frameIdx * FRAME_PAYLOAD;
-            uint16_t l = p.payloadLen;
-            if (l > FRAME_PAYLOAD) l = FRAME_PAYLOAD;
-            if (off + l <= MAX_MESSAGE_BYTES) {
-                memcpy(slot->data + off, p.payload, l);
-                slot->frameMask |= bit;
-                slot->totalPayloadLen += l;
-                slot->lastUpdate = nowMs();
-            }
-        }
+    if (!validFragment(p)) return;
+    const bool needsAck = p.targetID == myID && (p.flags & FLAG_ACK_REQ);
+    const uint8_t need = frameMaskFor(p.totalFrames);
+    if (const auto* receipt = rxFind(rxReceipts, RX_RECEIPT_COUNT, p)) {
+        if (needsAck && fragmentMatches(*receipt, p)) sendAckBitmap(p.senderID, p.sessionID, receipt->frameMask);
+        return;
     }
-    uint8_t need = (1u << slot->totalFrames) - 1;
-    if ((slot->frameMask & need) == need) {
-        processFinalMessage(p, slot->data, slot->totalPayloadLen);
-        if (p.targetID == myID && (p.flags & FLAG_ACK_REQ))
-            sendAckBitmap(p.senderID, p.sessionID, slot->frameMask);
-        memset(slot, 0, sizeof(IncomingMessage));
-    } else if (p.targetID == myID && (p.flags & FLAG_ACK_REQ)) {
-        sendAckBitmap(p.senderID, p.sessionID, slot->frameMask);
+
+    IncomingMessage* slot = rxFind(rxSlots, RX_SLOT_COUNT, p);
+    if (slot) {
+        if (!fragmentMatches(*slot, p)) return;
+    } else {
+        slot = rxFree(rxSlots, RX_SLOT_COUNT);
+        if (!slot) return;
+        *slot = {};
+        slot->active = true;
+        slot->senderID = p.senderID;
+        slot->targetID = p.targetID;
+        slot->sessionID = p.sessionID;
+        slot->msgType = p.msgType;
+        slot->flags = p.flags;
+        slot->totalFrames = p.totalFrames;
+        slot->encryptedSeq = p.seq;
+        slot->encryptedTimestamp = p.timestamp;
+    }
+
+    const uint8_t bit = 1u << p.frameIdx;
+    if (!(slot->frameMask & bit)) {
+        memcpy(slot->data + p.frameIdx * FRAME_PAYLOAD, p.payload, p.payloadLen);
+        slot->frameLens[p.frameIdx] = p.payloadLen;
+        slot->totalPayloadLen += p.payloadLen;
+        slot->frameMask |= bit;
+        slot->lastUpdate = nowMs();
+        if (slot->frameMask == need) slot->completionFrame = p.frameIdx;
+    }
+    if (slot->frameMask != need) {
+        if (needsAck) sendAckBitmap(p.senderID, p.sessionID, slot->frameMask);
+        return;
+    }
+
+    // Keep a receipt before acknowledging completion, including when the final ACK is lost.
+    IncomingMessage* receipt = rxFree(rxReceipts, RX_RECEIPT_COUNT);
+    const ReceiveResult result = receipt ? processFinalMessage(p, slot->data, slot->totalPayloadLen)
+                                         : ReceiveResult::RetryLater;
+    if (result == ReceiveResult::Accepted) {
+        *receipt = *slot;
+        receipt->lastUpdate = nowMs();
+        slot->active = false;
+        if (needsAck) sendAckBitmap(p.senderID, p.sessionID, need);
+    } else if (result == ReceiveResult::Rejected || !needsAck) {
+        slot->active = false;
+    } else {
+        // The last fragment is the sender's signal to retry acceptance of the assembled message.
+        sendAckBitmap(p.senderID, p.sessionID, need & ~(1u << slot->completionFrame));
     }
 }
 
@@ -1053,14 +1192,16 @@ static void radioTransmitBlocking(const GPacket& p) {
     radio.standby();
     delay(20);
     int st = radio.transmit((uint8_t*)&p, sizeof(GPacket));
-    if (st != RADIOLIB_ERR_NONE) Serial.printf("[TX-LoRa] err=%d\n", st);
+    if (st != RADIOLIB_ERR_NONE)
+        Serial.printf("[TX-LoRa] err=%d target=%08X session=%u frame=%u\n", st, p.targetID,
+                      (unsigned)p.sessionID, (unsigned)p.frameIdx);
     delay(20);
     radio.startReceive();
 }
 
 static bool enqueueTx(const GPacket& p) {
     TxRequest r; r.packet = p;
-    return xQueueSend(txQueue, &r, pdMS_TO_TICKS(500)) == pdTRUE;
+    return txQueue && xQueueSend(txQueue, &r, 0) == pdTRUE;
 }
 
 static void handleReceivedPacketFromProto(GPacket& p, ProtoType src);
@@ -1093,20 +1234,23 @@ static IPAddress wifiBroadcastFor(IPAddress ip, IPAddress mask) {
                      ip[2] | ~mask[2], ip[3] | ~mask[3]);
 }
 
-static void wifiSend(const GPacket& p) {
-    if (!g_wifiReady) return;
+static bool wifiSendTo(const GPacket& p, IPAddress address) {
+    if (!g_udp.beginPacket(address, UDP_DATA_PORT)) return false;
+    const size_t written = g_udp.write((const uint8_t*)&p, sizeof(GPacket));
+    const bool sent = g_udp.endPacket() != 0;
+    return written == sizeof(GPacket) && sent;
+}
+
+static bool wifiSend(const GPacket& p) {
+    if (!g_wifiReady) return false;
+    bool sent = false;
     if (WiFi.status() == WL_CONNECTED) {
-        IPAddress b = wifiBroadcastFor(WiFi.localIP(), WiFi.subnetMask());
-        g_udp.beginPacket(b, UDP_DATA_PORT);
-        g_udp.write((const uint8_t*)&p, sizeof(GPacket));
-        g_udp.endPacket();
+        sent = wifiSendTo(p, wifiBroadcastFor(WiFi.localIP(), WiFi.subnetMask()));
     }
     if (WiFi.getMode() & WIFI_MODE_AP) {
-        IPAddress b = wifiBroadcastFor(WiFi.softAPIP(), IPAddress(255,255,255,0));
-        g_udp.beginPacket(b, UDP_DATA_PORT);
-        g_udp.write((const uint8_t*)&p, sizeof(GPacket));
-        g_udp.endPacket();
+        if (wifiSendTo(p, wifiBroadcastFor(WiFi.softAPIP(), IPAddress(255,255,255,0)))) sent = true;
     }
+    return sent;
 }
 
 static void wifiDataTick() {
@@ -1209,9 +1353,8 @@ class QorlynBleRxCB : public BLECharacteristicCallbacks {
     }
 };
 
-static void bleSendPeripheral(const uint8_t* data, size_t len) {
-    if (!g_btReady) return;
-    if (!g_bleCentralConnected || !g_bleTxChar) return;
+static bool bleSendPeripheral(const uint8_t* data, size_t len) {
+    if (!g_btReady || !g_bleCentralConnected || !g_bleTxChar) return false;
     size_t off = 0;
     while (off < len) {
         size_t chunk = len - off;
@@ -1221,6 +1364,7 @@ static void bleSendPeripheral(const uint8_t* data, size_t len) {
         off += chunk;
         vTaskDelay(pdMS_TO_TICKS(5));
     }
+    return true;
 }
 
 static void bleCentralNotifyCB(BLERemoteCharacteristic* c, uint8_t* data, size_t len, bool isNotify) {
@@ -1357,11 +1501,9 @@ static void bleHandleIncoming(const uint8_t* data, size_t len) {
     }
 }
 
-static void bleSend(const GPacket& p) {
-    if (!g_btReady) return;
-    if (g_bleCentralConnected && g_bleTxChar) {
-        bleSendPeripheral((const uint8_t*)&p, sizeof(GPacket));
-    }
+static bool bleSend(const GPacket& p) {
+    if (!g_btReady) return false;
+    bool sent = bleSendPeripheral((const uint8_t*)&p, sizeof(GPacket));
     for (int i = 0; i < BLE_MAX_CENTRALS; i++) {
         if (!g_bleCentrals[i].active) continue;
         if (p.targetID != BROADCAST_ID && g_bleCentrals[i].peerID != p.targetID) continue;
@@ -1371,12 +1513,16 @@ static void bleSend(const GPacket& p) {
         while (off < sizeof(GPacket)) {
             size_t chunk = sizeof(GPacket) - off;
             if (chunk > BLE_MTU_PAYLOAD) chunk = BLE_MTU_PAYLOAD;
-            rxr->writeValue((uint8_t*)((const uint8_t*)&p + off), chunk, false);
+            if (!rxr->writeValue((uint8_t*)((const uint8_t*)&p + off), chunk, false)) break;
             off += chunk;
         }
-        g_bleCentrals[i].lastSeen = nowMs();
-        if (p.targetID != BROADCAST_ID) return;
+        if (off == sizeof(GPacket)) {
+            sent = true;
+            g_bleCentrals[i].lastSeen = nowMs();
+            if (p.targetID != BROADCAST_ID) break;
+        }
     }
+    return sent;
 }
 
 // ============================================================================
@@ -1408,8 +1554,8 @@ static ProtoType selectProtoFor(uint32_t target) {
 static bool sendVia(ProtoType proto, const GPacket& p) {
     switch (proto) {
         case PROTO_LORA: return enqueueTx(p);
-        case PROTO_WIFI: wifiSend(p); return true;
-        case PROTO_BT:   bleSend(p); return true;
+        case PROTO_WIFI: return wifiSend(p);
+        case PROTO_BT:   return bleSend(p);
     }
     return false;
 }
@@ -1429,56 +1575,60 @@ static bool transmitFrame(GPacket& p) {
         if (!sent) Serial.println("[TX] handshake: nessun proto ready");
         return sent;
     }
-    ProtoType useProto = selectProtoFor(p.targetID);
-    p.originProto = (uint8_t)useProto;
-    if (!protoReady(useProto)) {
-        Serial.printf("[TX] proto %s non ready\n", protoName(useProto));
-        return false;
+    const ProtoType preferred = selectProtoFor(p.targetID);
+    p.originProto = (uint8_t)preferred;
+    if (protoReady(preferred) && sendVia(preferred, p)) return true;
+    for (uint8_t i = 0; i < 3; i++) {
+        const ProtoType candidate = (ProtoType)i;
+        if (candidate == preferred || !protoReady(candidate)) continue;
+        p.originProto = i;
+        if (sendVia(candidate, p)) return true;
     }
-    return sendVia(useProto, p);
+    return false;
 }
 
 // ============================================================================
 // 19. ONION ROUTING (X25519 effimero per-hop)
 // ============================================================================
 static void onionTrackerSweep() {
-    unsigned long t = nowMs();
-    for (int i = 0; i < ONION_TRACKER_SIZE; i++)
-        if (g_onionTrackers[i].active && (t - g_onionTrackers[i].sentAt) > ONION_TRACKER_TTL)
-            g_onionTrackers[i].active = false;
-}
-
-static uint32_t onionTrackerAdd(uint32_t targetID) {
-    int slot = -1;
-    for (int i = 0; i < ONION_TRACKER_SIZE; i++)
-        if (!g_onionTrackers[i].active) { slot = i; break; }
-    if (slot < 0) {
-        unsigned long oldestT = ULONG_MAX;
-        for (int i = 0; i < ONION_TRACKER_SIZE; i++)
-            if (g_onionTrackers[i].sentAt < oldestT) { oldestT = g_onionTrackers[i].sentAt; slot = i; }
+    const unsigned long now = nowMs();
+    for (auto& tracker : g_onionTrackers) {
+        if (!tracker.active || now - tracker.sentAt < ONION_TRACKER_TTL) continue;
+        reportDelivery(DeliveryKind::OnionEndToEnd, DeliveryState::TimedOut, tracker.targetID, tracker.token);
+        tracker.active = false;
     }
-    uint32_t token;
-    do { token = esp_random(); } while (token == 0);
-    g_onionTrackers[slot].active = true;
-    g_onionTrackers[slot].token = token;
-    g_onionTrackers[slot].targetID = targetID;
-    g_onionTrackers[slot].sentAt = nowMs();
-    return token;
 }
 
-static bool onionTrackerConsume(uint32_t token) {
-    for (int i = 0; i < ONION_TRACKER_SIZE; i++) {
-        if (g_onionTrackers[i].active && g_onionTrackers[i].token == token) {
-            g_onionTrackers[i].active = false;
-            return true;
+static OnionTracker* onionTrackerAlloc() {
+    for (auto& tracker : g_onionTrackers) if (!tracker.active) return &tracker;
+    return nullptr;
+}
+
+static uint32_t nextOnionToken() {
+    for (;;) {
+        const uint32_t token = esp_random();
+        if (!token) continue;
+        bool used = false;
+        for (const auto& tracker : g_onionTrackers) {
+            if (tracker.active && tracker.token == token) { used = true; break; }
         }
+        if (!used) return token;
+    }
+}
+
+static bool onionTrackerConsume(uint32_t token, uint32_t sender) {
+    for (auto& tracker : g_onionTrackers) {
+        if (!tracker.active || tracker.token != token || tracker.targetID != sender) continue;
+        reportDelivery(DeliveryKind::OnionEndToEnd, DeliveryState::Acknowledged, sender, token);
+        tracker.active = false;
+        return true;
     }
     return false;
 }
 
-static void dispatchOnionDelivered(uint32_t origSender, uint8_t type,
-                                   uint8_t* data, uint16_t len,
-                                   bool ackReq, uint32_t ackToken);
+static ReceiveResult dispatchOnionDelivered(uint32_t origSender, uint8_t type,
+                                            uint8_t* data, uint16_t len,
+                                            bool ackReq, uint32_t ackToken);
 
 static bool onionBuildLayer(const uint8_t* hop_pk,
                             const uint8_t* plaintext, uint16_t ptLen,
@@ -1503,31 +1653,36 @@ static bool onionBuildLayer(const uint8_t* hop_pk,
     return true;
 }
 
-static bool onionSend(GMessageType finalType, uint32_t target,
-                      const uint8_t* data, uint16_t dataLen,
-                      const uint32_t* hops, uint8_t nHops,
-                      bool ackReq) {
-    uint8_t pathLen = nHops + 1;
-    if (pathLen > ONION_MAX_HOPS) return false;
+static SendResult onionSend(GMessageType finalType, uint32_t target,
+                            const uint8_t* data, uint16_t dataLen,
+                            const uint32_t* hops, uint8_t nHops,
+                            bool ackReq) {
+    if (nHops >= ONION_MAX_HOPS) return SendResult::InvalidTarget;
+    const uint8_t pathLen = nHops + 1;
 
     uint32_t path[ONION_MAX_HOPS];
     for (uint8_t i = 0; i < nHops; i++) path[i] = hops[i];
     path[nHops] = target;
 
     for (uint8_t i = 0; i < pathLen; i++) {
-        if (path[i] == BROADCAST_ID) return false;
-        if (path[i] == myID) continue;  // siamo noi stessi, skip check
+        if (path[i] == 0 || path[i] == BROADCAST_ID || (i == 0 && path[i] == myID)) return SendResult::InvalidTarget;
+        if (path[i] == myID) {
+            if (!g_x25519_ready) return SendResult::NoSession;
+            continue;
+        }
+        if (isBlocked(path[i])) return SendResult::Blocked;
         PeerSession* ps = peerFind(path[i]);
         if (!ps || !ps->has_x25519_pk) {
             Serial.printf("[ONION] no x25519 pk for %08X\n", path[i]);
-            return false;
+            return SendResult::NoSession;
         }
     }
 
     uint16_t overhead = ONION_LAYER_OVERHEAD * pathLen + ONION_INNER_HDR;
-    if (dataLen + overhead > MAX_MESSAGE_BYTES) return false;
-
-    uint32_t ackToken = ackReq ? onionTrackerAdd(target) : 0;
+    if (dataLen + overhead > MAX_MESSAGE_BYTES) return SendResult::TooLong;
+    OnionTracker* tracker = ackReq ? onionTrackerAlloc() : nullptr;
+    if ((ackReq && !tracker) || !outgoingAlloc()) return SendResult::QueueFull;
+    const uint32_t ackToken = tracker ? nextOnionToken() : 0;
 
     {
         uint16_t i = 0;
@@ -1548,29 +1703,15 @@ static bool onionSend(GMessageType finalType, uint32_t target,
         p0[i++] = (ackToken      ) & 0xFF;
         if (dataLen) { memcpy(p0 + i, data, dataLen); i += dataLen; }
 
-        const uint8_t* target_pk;
-        if (target == myID) {
-            target_pk = g_x25519_pk;
-        } else {
-            PeerSession* tps = peerFind(target);
-            if (!tps) return false;
-            target_pk = tps->x25519_pk;
-        }
+        const uint8_t* target_pk = target == myID ? g_x25519_pk : peerFind(target)->x25519_pk;
         uint16_t curLen = 0;
-        if (!onionBuildLayer(target_pk, p0, i, s_onionA, curLen)) return false;
+        if (!onionBuildLayer(target_pk, p0, i, s_onionA, curLen)) return SendResult::EncryptionFailed;
         uint16_t bufLen = curLen;
         uint8_t* cur = s_onionA;
         uint8_t* nxt = s_onionB;
 
         for (int k = (int)nHops - 1; k >= 0; k--) {
-            const uint8_t* hop_pk;
-            if (path[k] == myID) {
-                hop_pk = g_x25519_pk;
-            } else {
-                PeerSession* ps = peerFind(path[k]);
-                if (!ps) return false;
-                hop_pk = ps->x25519_pk;
-            }
+            const uint8_t* hop_pk = path[k] == myID ? g_x25519_pk : peerFind(path[k])->x25519_pk;
             uint32_t nextHop = path[k + 1];
 
             uint8_t plain[ONION_BUF];
@@ -1586,7 +1727,7 @@ static bool onionSend(GMessageType finalType, uint32_t target,
             memcpy(plain + j, cur, bufLen); j += bufLen;
 
             uint16_t outLen = 0;
-            if (!onionBuildLayer(hop_pk, plain, j, nxt, outLen)) return false;
+            if (!onionBuildLayer(hop_pk, plain, j, nxt, outLen)) return SendResult::EncryptionFailed;
             uint8_t* t = cur; cur = nxt; nxt = t;
             bufLen = outLen;
         }
@@ -1594,23 +1735,26 @@ static bool onionSend(GMessageType finalType, uint32_t target,
         Serial.printf("[ONION] send path=%u target=%08X len=%u ack=%d\n",
                       pathLen, target, bufLen, ackReq ? 1 : 0);
 
-        uint32_t firstHop = (nHops > 0) ? path[0] : target;
-        outgoingStart(MSG_ONION, firstHop, cur, bufLen,
-                      FLAG_RELAY_OK | FLAG_NO_RETRY, false);
+        const SendResult result = outgoingStart(MSG_ONION, path[0], cur, bufLen, FLAG_RELAY_OK);
+        if (result != SendResult::Accepted) return result;
     }
-    return true;
+    if (tracker) {
+        *tracker = {true, ackToken, target, nowMs()};
+        reportDelivery(DeliveryKind::OnionEndToEnd, DeliveryState::Pending, target, ackToken);
+    }
+    return SendResult::Accepted;
 }
 
-static void handleOnionLayer(uint32_t fromHop, uint8_t* data, uint16_t len) {
-    if (!g_x25519_ready) return;
-    if (len < ONION_EPH_PUB + 28) return;
+static ReceiveResult handleOnionLayer(uint8_t* data, uint16_t len) {
+    if (!g_x25519_ready) return ReceiveResult::RetryLater;
+    if (len < ONION_EPH_PUB + ENC_OVERHEAD + ONION_LAYER_HDR) return ReceiveResult::Rejected;
 
     const uint8_t* eph_pub = data;
     const uint8_t* ct = data + ONION_EPH_PUB;
     uint16_t ctLen = len - ONION_EPH_PUB;
 
     uint8_t K[32];
-    if (!x25519Shared(g_x25519_sk, eph_pub, K)) return;
+    if (!x25519Shared(g_x25519_sk, eph_pub, K)) return ReceiveResult::Rejected;
 
     uint8_t aad[X25519_KEY_SIZE];
     memcpy(aad, eph_pub, X25519_KEY_SIZE);
@@ -1618,9 +1762,9 @@ static void handleOnionLayer(uint32_t fromHop, uint8_t* data, uint16_t len) {
     uint16_t plainLen = 0;
     if (!x25519Decrypt(K, aad, X25519_KEY_SIZE, ct, ctLen, s_onionPlain, plainLen)) {
         Serial.println("[ONION] decrypt fail");
-        return;
+        return ReceiveResult::Rejected;
     }
-    if (plainLen < ONION_LAYER_HDR) return;
+    if (plainLen < ONION_LAYER_HDR) return ReceiveResult::Rejected;
 
     uint32_t nextHop = ((uint32_t)s_onionPlain[0] << 24) | ((uint32_t)s_onionPlain[1] << 16)
                      | ((uint32_t)s_onionPlain[2] <<  8) |  (uint32_t)s_onionPlain[3];
@@ -1628,10 +1772,10 @@ static void handleOnionLayer(uint32_t fromHop, uint8_t* data, uint16_t len) {
     uint8_t  nextFlags = s_onionPlain[5];
     uint16_t innerLen = ((uint16_t)s_onionPlain[6] << 8) | s_onionPlain[7];
     uint8_t* inner    = s_onionPlain + ONION_LAYER_HDR;
-    if (innerLen > plainLen - ONION_LAYER_HDR) return;
+    if (innerLen != plainLen - ONION_LAYER_HDR) return ReceiveResult::Rejected;
 
     if (nextHop == 0) {
-        if (innerLen < ONION_INNER_HDR) return;
+        if (innerLen < ONION_INNER_HDR || (nextFlags & ~ONION_FLAG_ACK_REQ)) return ReceiveResult::Rejected;
         uint32_t origSender = ((uint32_t)inner[0] << 24) | ((uint32_t)inner[1] << 16)
                             | ((uint32_t)inner[2] <<  8) |  (uint32_t)inner[3];
         uint32_t token = ((uint32_t)inner[4] << 24) | ((uint32_t)inner[5] << 16)
@@ -1640,56 +1784,50 @@ static void handleOnionLayer(uint32_t fromHop, uint8_t* data, uint16_t len) {
         uint8_t* userData = inner + ONION_INNER_HDR;
         uint16_t userLen = innerLen - ONION_INNER_HDR;
 
-        if (nextType == MSG_ONION || nextType == MSG_ACK || nextType == MSG_ONION_ACK) return;
+        if (!origSender || origSender == BROADCAST_ID || (ackReq && !token) || isBlocked(origSender))
+            return ReceiveResult::Rejected;
+        if (nextType == MSG_ONION || nextType == MSG_ACK || nextType == MSG_ONION_ACK)
+            return ReceiveResult::Rejected;
 
-        dispatchOnionDelivered(origSender, nextType, userData, userLen, ackReq, token);
-        Serial.printf("[ONION] delivered from %08X len=%u\n", origSender, userLen);
-    } else {
-        if (nextType != MSG_ONION) return;
-
-        outgoingStart(MSG_ONION, nextHop, inner, innerLen,
-                      FLAG_RELAY_OK | FLAG_NO_RETRY, false);
-        Serial.printf("[ONION] relay -> %08X (%u B)\n", nextHop, innerLen);
+        return dispatchOnionDelivered(origSender, nextType, userData, userLen, ackReq, token);
     }
+    if (nextType != MSG_ONION || nextFlags || nextHop == myID || nextHop == BROADCAST_ID ||
+        isBlocked(nextHop) || innerLen < ONION_EPH_PUB + ENC_OVERHEAD + ONION_LAYER_HDR)
+        return ReceiveResult::Rejected;
+
+    if (outgoingStart(MSG_ONION, nextHop, inner, innerLen, FLAG_RELAY_OK) != SendResult::Accepted)
+        return ReceiveResult::RetryLater;
+    Serial.printf("[ONION] relay -> %08X (%u B)\n", nextHop, innerLen);
+    return ReceiveResult::Accepted;
 }
 
 // ============================================================================
 // 20. ONION DELIVERY + ACK end-to-end
 // ============================================================================
-static void dispatchOnionDelivered(uint32_t origSender, uint8_t type,
-                                   uint8_t* data, uint16_t len,
-                                   bool ackReq, uint32_t ackToken) {
-    if (ackReq && g_x25519_ready) {
-        PeerSession* sPeer = peerFind(origSender);
-        if (sPeer && sPeer->has_x25519_pk) {
-            uint8_t eph_sk[X25519_KEY_SIZE];
-            uint8_t eph_pk[X25519_KEY_SIZE];
-            if (x25519GenKeypair(eph_sk, eph_pk)) {
-                uint8_t K[32];
-                if (x25519Shared(eph_sk, sPeer->x25519_pk, K)) {
-                    uint8_t token[4] = {
-                        (uint8_t)(ackToken >> 24), (uint8_t)(ackToken >> 16),
-                        (uint8_t)(ackToken >>  8), (uint8_t)(ackToken      )
-                    };
-                    uint8_t aad[X25519_KEY_SIZE];
-                    memcpy(aad, eph_pk, X25519_KEY_SIZE);
-                    uint8_t ct[64]; uint16_t ctLen = 0;
-                    if (x25519Encrypt(K, aad, X25519_KEY_SIZE, token, 4, ct, ctLen)) {
-                        uint8_t payload[X25519_KEY_SIZE + 64];
-                        memcpy(payload, eph_pk, X25519_KEY_SIZE);
-                        memcpy(payload + X25519_KEY_SIZE, ct, ctLen);
-                        uint16_t plen = X25519_KEY_SIZE + ctLen;
-
-                        GPacket p;
-                        buildHeader(p, MSG_ONION_ACK, origSender, 1, 0, plen,
-                                    FLAG_RELAY_OK | FLAG_X25519_ENC | FLAG_ACK_REQ,
-                                    ++g_sessionCounter, g_sessionCounter++, DEFAULT_TTL);
-                        memcpy(p.payload, payload, plen);
-                        transmitFrame(p);
-                        Serial.printf("[ONION] ACK -> %08X\n", origSender);
-                    }
-                }
-            }
+static ReceiveResult dispatchOnionDelivered(uint32_t origSender, uint8_t type,
+                                            uint8_t* data, uint16_t len,
+                                            bool ackReq, uint32_t ackToken) {
+    if (ackReq && origSender != myID) {
+        PeerSession* peer = peerFind(origSender);
+        if (peer && peer->has_x25519_pk) {
+            uint8_t ephSk[X25519_KEY_SIZE];
+            uint8_t payload[X25519_KEY_SIZE + ENC_OVERHEAD + ONION_TOKEN_LEN];
+            uint8_t key[32];
+            if (!x25519GenKeypair(ephSk, payload) || !x25519Shared(ephSk, peer->x25519_pk, key))
+                return ReceiveResult::RetryLater;
+            const uint8_t token[ONION_TOKEN_LEN] = {
+                (uint8_t)(ackToken >> 24), (uint8_t)(ackToken >> 16),
+                (uint8_t)(ackToken >> 8), (uint8_t)ackToken
+            };
+            uint16_t ctLen = 0;
+            if (!x25519Encrypt(key, payload, X25519_KEY_SIZE, token, sizeof(token), payload + X25519_KEY_SIZE, ctLen))
+                return ReceiveResult::RetryLater;
+            if (outgoingStart(MSG_ONION_ACK, origSender, payload, X25519_KEY_SIZE + ctLen,
+                              FLAG_RELAY_OK | FLAG_X25519_ENC) != SendResult::Accepted)
+                return ReceiveResult::RetryLater;
+            Serial.printf("[ONION] ACK queued -> %08X\n", origSender);
+        } else {
+            Serial.printf("[ONION] no X25519 key for end-to-end ACK to %08X\n", origSender);
         }
     }
 
@@ -1713,29 +1851,28 @@ static void dispatchOnionDelivered(uint32_t origSender, uint8_t type,
             Serial.printf("[ONION] type 0x%02X len=%u from %08X\n", type, len, origSender);
             break;
     }
+    if (ackReq && origSender == myID) onionTrackerConsume(ackToken, myID);
+    return ReceiveResult::Accepted;
 }
 
-static void handleOnionAckPacket(GPacket& frame, uint8_t* data, uint16_t len) {
-    if (!g_x25519_ready) return;
-    if (len < X25519_KEY_SIZE + 28) return;
-    const uint8_t* eph_pub = data;
-    const uint8_t* ct = data + X25519_KEY_SIZE;
-    uint16_t ctLen = len - X25519_KEY_SIZE;
+static ReceiveResult handleOnionAckPacket(const GPacket& frame, const uint8_t* data, uint16_t len) {
+    if (!g_x25519_ready) return ReceiveResult::RetryLater;
+    if (frame.targetID != myID || frame.totalFrames != 1 || !(frame.flags & FLAG_X25519_ENC) ||
+        len != X25519_KEY_SIZE + ENC_OVERHEAD + ONION_TOKEN_LEN) return ReceiveResult::Rejected;
 
-    uint8_t K[32];
-    if (!x25519Shared(g_x25519_sk, eph_pub, K)) return;
-    uint8_t aad[X25519_KEY_SIZE];
-    memcpy(aad, eph_pub, X25519_KEY_SIZE);
+    uint8_t key[32];
+    if (!x25519Shared(g_x25519_sk, data, key)) return ReceiveResult::Rejected;
+    uint8_t token[ONION_TOKEN_LEN];
+    uint16_t tokenLen = 0;
+    if (!x25519Decrypt(key, data, X25519_KEY_SIZE, data + X25519_KEY_SIZE, len - X25519_KEY_SIZE,
+                       token, tokenLen) || tokenLen != sizeof(token))
+        return ReceiveResult::Rejected;
 
-    uint8_t token[4]; uint16_t outLen = 0;
-    if (!x25519Decrypt(K, aad, X25519_KEY_SIZE, ct, ctLen, token, outLen)) return;
-    if (outLen < 4) return;
-    uint32_t tok = ((uint32_t)token[0] << 24) | ((uint32_t)token[1] << 16)
-                 | ((uint32_t)token[2] <<  8) |  (uint32_t)token[3];
-    if (onionTrackerConsume(tok)) {
-        Serial.printf("[ONION] *** ACK E2E da %08X ***\n", frame.senderID);
-        updateUI("ONION ACK", "delivered");
-    }
+    const uint32_t id = ((uint32_t)token[0] << 24) | ((uint32_t)token[1] << 16)
+                      | ((uint32_t)token[2] << 8) | (uint32_t)token[3];
+    if (!onionTrackerConsume(id, frame.senderID)) return ReceiveResult::Rejected;
+    updateUI("ONION ACK", "delivered");
+    return ReceiveResult::Accepted;
 }
 
 // ============================================================================
@@ -1762,26 +1899,26 @@ static void handleHeartbeatPayload(const uint8_t* data, uint16_t len, uint32_t s
     Serial.printf("[X25519] got pk from %08X\n", sender);
 }
 
-static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t remoteID) {
-    if (len != KYBER_PK_SIZE) return;
-    if (isBlocked(remoteID)) return;
+static ReceiveResult handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t remoteID) {
+    if (len != KYBER_PK_SIZE || isBlocked(remoteID)) return ReceiveResult::Rejected;
     PeerSession* ps = peerFind(remoteID);
-    if (ps && ps->state == PEER_ESTABLISHED) return;
+    if (ps && ps->state == PEER_ESTABLISHED) return ReceiveResult::Accepted;
 
     unsigned long t = nowMs();
-    if (ps && (t - ps->last_request_time < REQUEST_MIN_INTERVAL)) return;
+    if (ps && (t - ps->last_request_time < REQUEST_MIN_INTERVAL)) return ReceiveResult::RetryLater;
+
+    PendingPeer* pp = pendingFind(remoteID);
+    if (!pp) pp = pendingAlloc();
+    if (!pp) return ReceiveResult::RetryLater;
 
     if (!ps) {
         ps = peerGetOrCreate(remoteID);
-        if (!ps) return;
+        if (!ps) return ReceiveResult::RetryLater;
     }
     ps->last_request_time = t;
     ps->last_activity = t;
     ps->lastSeenProto = g_lastRxProto;
 
-    PendingPeer* pp = pendingFind(remoteID);
-    if (!pp) pp = pendingAlloc();
-    if (!pp) return;
     pp->active = true;
     pp->peerID = remoteID;
     memcpy(pp->pk, data, KYBER_PK_SIZE);
@@ -1800,13 +1937,17 @@ static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t 
         static uint8_t ct[KYBER_CT_SIZE];
         uint8_t shared[32];
         pqc_kyber512_encapsulate(ct, shared, pp->pk);
+        if (outgoingStart(MSG_KYBER_CIPHERTEXT, remoteID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK) != SendResult::Accepted) {
+            Serial.printf("[KYBER] coda piena, richiesta da %08X in attesa\n", remoteID);
+            updateUI("PENDING", "richiesta peer");
+            return ReceiveResult::Accepted;
+        }
         memcpy(ps->shared_secret, shared, 32);
         ps->state = PEER_ESTABLISHED;
         ps->tx_seq = 1;
         ps->last_rx_seq = 0;
         ps->lastSeenProto = g_lastRxProto;
         pendingFree(remoteID);
-        outgoingStart(MSG_KYBER_CIPHERTEXT, remoteID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK, true);
         Serial.printf("[KYBER] auto-accept %08X\n", remoteID);
         updateUI("SECURE", "auto");
         sendMyX25519To(remoteID);
@@ -1814,14 +1955,14 @@ static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t 
         Serial.printf("[KYBER] PENDING %08X\n", remoteID);
         updateUI("PENDING", "richiesta peer");
     }
+    return ReceiveResult::Accepted;
 }
 
-static void handleKeyExchangeCiphertext(const uint8_t* data, uint16_t len, uint32_t remoteID) {
-    if (len != KYBER_CT_SIZE) return;
-    if (!g_kyber_ready) return;
-    if (isBlocked(remoteID)) return;
+static ReceiveResult handleKeyExchangeCiphertext(const uint8_t* data, uint16_t len, uint32_t remoteID) {
+    if (len != KYBER_CT_SIZE || isBlocked(remoteID)) return ReceiveResult::Rejected;
+    if (!g_kyber_ready) return ReceiveResult::RetryLater;
     PeerSession* ps = peerFind(remoteID);
-    if (!ps || ps->state != PEER_PENDING_OUT) return;
+    if (!ps || ps->state != PEER_PENDING_OUT) return ReceiveResult::Rejected;
     uint8_t shared[32];
     pqc_kyber512_decapsulate(shared, data, g_kyber_sk);
     memcpy(ps->shared_secret, shared, 32);
@@ -1833,10 +1974,11 @@ static void handleKeyExchangeCiphertext(const uint8_t* data, uint16_t len, uint3
     Serial.printf("[KYBER] ESTABLISHED with %08X\n", remoteID);
     updateUI("SECURE", "sessione attiva");
     sendMyX25519To(remoteID);
+    return ReceiveResult::Accepted;
 }
 
 static bool initiateHandshake(uint32_t target) {
-    if (target == BROADCAST_ID || target == myID) {
+    if (target == 0 || target == BROADCAST_ID || target == myID) {
         Serial.println(F("[KYBER] target non valido"));
         return false;
     }
@@ -1856,6 +1998,7 @@ static bool initiateHandshake(uint32_t target) {
             return false;
         }
     }
+    if (!outgoingAlloc()) { Serial.println(F("[KYBER] coda piena")); return false; }
     if (!ps) {
         ps = peerGetOrCreate(target);
         if (!ps) return false;
@@ -1881,13 +2024,16 @@ static bool peerAcceptPending(uint32_t peerID) {
     static uint8_t ct[KYBER_CT_SIZE];
     uint8_t shared[32];
     pqc_kyber512_encapsulate(ct, shared, pp->pk);
+    if (outgoingStart(MSG_KYBER_CIPHERTEXT, peerID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK) != SendResult::Accepted) {
+        Serial.println(F("[KYBER] coda piena"));
+        return false;
+    }
     memcpy(ps->shared_secret, shared, 32);
     ps->state = PEER_ESTABLISHED;
     ps->tx_seq = 1;
     ps->last_rx_seq = 0;
     ps->last_activity = nowMs();
     pendingFree(peerID);
-    outgoingStart(MSG_KYBER_CIPHERTEXT, peerID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK, true);
     Serial.printf("[KYBER] ACCEPT %08X\n", peerID);
     updateUI("ACCEPT", "peer OK");
     sendMyX25519To(peerID);
@@ -1910,35 +2056,28 @@ static bool peerRejectPending(uint32_t peerID) {
 // ============================================================================
 // 22. FINAL DISPATCH
 // ============================================================================
-static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
+static ReceiveResult processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
     uint8_t  type   = frame.msgType;
     uint32_t sender = frame.senderID;
 
-    if (isBlocked(sender)) return;
+    if (isBlocked(sender)) return ReceiveResult::Rejected;
 
-    if (type == MSG_ONION) { handleOnionLayer(sender, data, len); return; }
-    if (type == MSG_ONION_ACK) { handleOnionAckPacket(frame, data, len); return; }
-    if (type == MSG_KYBER_PUBKEY) { handleKeyExchangePubKey(data, len, sender); return; }
-    if (type == MSG_KYBER_CIPHERTEXT) { handleKeyExchangeCiphertext(data, len, sender); return; }
+    if (type == MSG_ONION) return handleOnionLayer(data, len);
+    if (type == MSG_ONION_ACK) return handleOnionAckPacket(frame, data, len);
+    if (type == MSG_KYBER_PUBKEY) return handleKeyExchangePubKey(data, len, sender);
+    if (type == MSG_KYBER_CIPHERTEXT) return handleKeyExchangeCiphertext(data, len, sender);
     if (type == MSG_KYBER_REJECT) {
         PeerSession* ps = peerFind(sender);
         if (ps && ps->state == PEER_PENDING_OUT) memset(ps, 0, sizeof(PeerSession));
         updateUI("REJECT", "peer rifiutato");
-        return;
+        return ReceiveResult::Accepted;
     }
-    if (type == MSG_ACK) {
-        if (len < 3) return;
-        uint16_t sess = (data[0] << 8) | data[1];
-        uint8_t  mask = data[2];
-        outgoingHandleAck(sender, sess, mask);
-        return;
-    }
-    if (type == MSG_NACK) return;
 
     if (type == MSG_HEARTBEAT) {
         if (len >= X25519_KEY_SIZE) handleHeartbeatPayload(data, len, sender);
-        return;
+        return ReceiveResult::Accepted;
     }
+    if (type != MSG_CHAT && type != MSG_SOS_MEDIC) return ReceiveResult::Rejected;
 
     const uint8_t* plain = data;
     uint16_t plainLen = len;
@@ -1946,10 +2085,10 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 
     if (frame.flags & FLAG_ENCRYPTED) {
         PeerSession* ps = peerFind(sender);
-        if (!ps || ps->state != PEER_ESTABLISHED) return;
+        if (!ps || ps->state != PEER_ESTABLISHED) return ReceiveResult::RetryLater;
         uint16_t outLen = 0;
-        if (!decryptGCM_AAD(ps->shared_secret, frame, data, len, tmp, outLen)) return;
-        if (frame.seq <= ps->last_rx_seq) return;
+        if (!decryptGCM_AAD(ps->shared_secret, frame, data, len, tmp, outLen)) return ReceiveResult::Rejected;
+        if (frame.seq <= ps->last_rx_seq) return ReceiveResult::Rejected;
         ps->last_rx_seq = frame.seq;
         ps->last_activity = nowMs();
         plain = tmp; plainLen = outLen;
@@ -1974,6 +2113,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
         && frame.targetID != BROADCAST_ID) {
         Serial.printf("[RX] *** PLAINTEXT da %08X ***\n", sender);
     }
+    return ReceiveResult::Accepted;
 }
 
 // ============================================================================
@@ -1981,7 +2121,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 // ============================================================================
 static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
     StateLock state;
-    if (!state) return;
+    if (!state || !validFragment(p) || p.senderID == myID) return;
     g_lastRxProto = (uint8_t)src;
 
     if (p.targetID != BROADCAST_ID && p.senderID != myID && isBlocked(p.senderID)) return;
@@ -1990,8 +2130,6 @@ static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
         PeerSession* ps = peerFind(p.senderID);
         if (ps && ps->state != PEER_NONE) ps->lastSeenProto = (uint8_t)src;
     }
-
-    if (dedupCheckAndInsert(p.senderID, p.sessionID, p.frameIdx)) return;
 
     bool isForMe     = (p.targetID == myID);
     bool isBroadcast = (p.targetID == BROADCAST_ID);
@@ -2007,7 +2145,7 @@ static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
                       (unsigned)p.frameIdx + 1, (unsigned)p.totalFrames);
     }
 
-    if (relayable && p.targetID != myID && p.msgType != MSG_ONION) {
+    if (relayable && !isForMe && p.msgType != MSG_ONION && !relaySeenRecently(p)) {
         GPacket r = p;
         r.ttl--;
         ProtoType outProto = src;
@@ -2023,8 +2161,10 @@ static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
         sendVia(outProto, r);
     }
     if (forMe) {
-        updateUI("RX", protoName(src), 0, 0);
-        handlePacketReassembly(p);
+        if (p.msgType == MSG_ACK) outgoingHandleAck(p, p.payload, p.payloadLen);
+        else if (p.msgType == MSG_HEARTBEAT && p.totalFrames == 1 && !(p.flags & FLAG_ACK_REQ))
+            processFinalMessage(p, p.payload, p.payloadLen);
+        else handlePacketReassembly(p);
     }
     lastActivity = nowMs();
 }
@@ -2057,7 +2197,8 @@ static SendResult sendUserMessage(SendMode mode, GMessageType type, uint32_t tar
         if (!encryptGCM_AAD(peer->shared_secret, p, data, len, p.payload, encryptedLen))
             return SendResult::EncryptionFailed;
         p.payloadLen = encryptedLen;
-        if (!transmitFrame(p)) return SendResult::Unavailable;
+        const SendResult result = outgoingStartPacket(p);
+        if (result != SendResult::Accepted) return result;
         ++g_sessionCounter;
         ++peer->tx_seq;
         return SendResult::Accepted;
@@ -2065,10 +2206,9 @@ static SendResult sendUserMessage(SendMode mode, GMessageType type, uint32_t tar
 
     if (mode != SendMode::EmergencyPlaintext && !broadcast) return SendResult::InvalidTarget;
     if (len > MAX_MESSAGE_BYTES) return SendResult::TooLong;
-    if (!protoReady(selectProtoFor(target))) return SendResult::Unavailable;
-
     const uint8_t flags = FLAG_RELAY_OK | (broadcast ? FLAG_BROADCAST : FLAG_PLAINTEXT_WARN);
-    if (!outgoingStart(type, target, data, len, flags)) return SendResult::Unavailable;
+    const SendResult result = outgoingStart(type, target, data, len, flags);
+    if (result != SendResult::Accepted) return result;
     if (!broadcast) {
         g_plaintextWarnUntil = nowMs() + 3000;
         Serial.printf("[TX] *** PLAINTEXT a %08X ***\n", target);
@@ -2078,15 +2218,72 @@ static SendResult sendUserMessage(SendMode mode, GMessageType type, uint32_t tar
 
 static const char* sendResultText(SendResult result) {
     switch (result) {
-        case SendResult::Accepted: return "Invio accettato";
+        case SendResult::Accepted: return "Messaggio in coda";
         case SendResult::InvalidTarget: return "Target non valido";
         case SendResult::Blocked: return "Target bloccato";
         case SendResult::NoSession: return "Nessuna sessione stabilita. Avvia HANDSHAKE.";
         case SendResult::TooLong: return "Messaggio troppo lungo per la modalita selezionata";
         case SendResult::EncryptionFailed: return "Cifratura fallita";
-        case SendResult::Unavailable: return "Trasporto o coda di invio non disponibile";
+        case SendResult::QueueFull: return "Coda di invio piena";
+        case SendResult::Unavailable: return "Trasporto non disponibile";
     }
     return "Errore di invio";
+}
+
+constexpr size_t DELIVERY_HISTORY_SIZE = 12;
+static DeliveryEvent deliveryHistory[DELIVERY_HISTORY_SIZE];
+static size_t deliveryHistoryNext = 0;
+static size_t deliveryHistoryCount = 0;
+
+static const char* deliveryKindText(DeliveryKind kind) {
+    switch (kind) {
+        case DeliveryKind::Direct: return "Diretto";
+        case DeliveryKind::Broadcast: return "Broadcast";
+        case DeliveryKind::OnionHop: return "Onion (hop)";
+        case DeliveryKind::OnionEndToEnd: return "Onion (end-to-end)";
+    }
+    return "Messaggio";
+}
+
+static const char* deliveryStateText(DeliveryState state) {
+    switch (state) {
+        case DeliveryState::Pending: return "in coda";
+        case DeliveryState::SentToTransport: return "inoltrato al trasporto";
+        case DeliveryState::Acknowledged: return "ACK ricevuto";
+        case DeliveryState::TimedOut: return "scaduto senza ACK";
+        case DeliveryState::TransportFailed: return "invio al trasporto fallito";
+    }
+    return "stato sconosciuto";
+}
+
+static void formatDeliveryEvent(const DeliveryEvent& event, char* text, size_t size) {
+    snprintf(text, size, "%s %08lX -> %08lX: %s", deliveryKindText(event.kind),
+             (unsigned long)event.id, (unsigned long)event.target, deliveryStateText(event.state));
+}
+
+// Called from the send/receive paths while the shared state lock is held.
+static void reportDelivery(DeliveryKind kind, DeliveryState state, uint32_t target, uint32_t id) {
+    const DeliveryEvent event{kind, state, target, id};
+    deliveryHistory[deliveryHistoryNext] = event;
+    deliveryHistoryNext = (deliveryHistoryNext + 1) % DELIVERY_HISTORY_SIZE;
+    if (deliveryHistoryCount < DELIVERY_HISTORY_SIZE) ++deliveryHistoryCount;
+
+    char text[110];
+    formatDeliveryEvent(event, text, sizeof(text));
+    Serial.printf("[DELIVERY] %s\n", text);
+}
+
+static String deliveryHistoryText() {
+    if (!deliveryHistoryCount) return "Nessun invio da mostrare.";
+    String history;
+    for (size_t i = 0; i < deliveryHistoryCount; ++i) {
+        const size_t index = (deliveryHistoryNext + DELIVERY_HISTORY_SIZE - 1 - i) % DELIVERY_HISTORY_SIZE;
+        char text[110];
+        formatDeliveryEvent(deliveryHistory[index], text, sizeof(text));
+        history += text;
+        history += '\n';
+    }
+    return history;
 }
 
 static bool parseHex32(const char* s, uint32_t* out) {
@@ -2246,11 +2443,17 @@ static String pageMain() {
     h += "<button class='sos' onclick=\"s('BROADCAST_SOS')\">SOS BROADCAST</button>";
     h += "<br><button class='danger' onclick=\"s('EMERGENCY_PLAINTEXT_CHAT')\">CHAT IN CHIARO (EMERGENZA)</button>";
     h += "<button class='danger' onclick=\"s('EMERGENCY_PLAINTEXT_SOS')\">SOS IN CHIARO (EMERGENZA)</button>";
+    h += "<p id='send-result' role='status'></p>";
+    h += "<h3>Stato consegna</h3><pre id='delivery-history' style='white-space:pre-wrap'></pre>";
     h += "</div>";
 
     h += "<script>";
     h += "function a(u){fetch(u).then(r=>r.ok?location.reload():r.text().then(t=>alert(t)));}";
     h += "function wl(){var v=document.getElementById('wlid').value;if(v)a('/wl_add?id='+v);}";
+    h += "function refreshDelivery(){var el=document.getElementById('delivery-history');";
+    h += "fetch('/delivery',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error();return r.text();})";
+    h += ".then(text=>{el.textContent=text;}).catch(()=>{el.textContent='Stato consegna non disponibile.';});}";
+    h += "refreshDelivery();setInterval(refreshDelivery,2500);";
     h += "function s(t){";
     h += "var tg=document.getElementById('t').value.trim(),hp=document.getElementById('hops').value,";
     h += "msg=document.getElementById('m').value,ack=document.getElementById('ack').checked?'1':'0';";
@@ -2259,19 +2462,20 @@ static String pageMain() {
     h += "if(emergency&&!confirm('Inviare in chiaro al destinatario '+tg+'? Chi intercetta il traffico puo leggerlo.'))return;";
     h += "fetch('/send',{method:'POST',body:new URLSearchParams({type:t,target:tg,";
     h += "hops:hp,ack:ack,msg:msg,confirm:emergency?'1':'0'})})";
-    h += ".then(r=>{if(!r.ok)return r.text().then(x=>alert(x));})";
-    h += ".catch(()=>alert('Richiesta di invio non riuscita.'));}";
+    h += ".then(r=>r.text()).then(text=>{document.getElementById('send-result').textContent=text;refreshDelivery();})";
+    h += ".catch(()=>{document.getElementById('send-result').textContent='Richiesta di invio non riuscita.';});}";
     h += "</script></body></html>";
     return h;
 }
 
 static int sendHttpStatus(SendResult result) {
     switch (result) {
-        case SendResult::Accepted: return 200;
+        case SendResult::Accepted: return 202;
         case SendResult::InvalidTarget:
         case SendResult::Blocked: return 400;
         case SendResult::NoSession: return 409;
         case SendResult::TooLong: return 413;
+        case SendResult::QueueFull: return 429;
         case SendResult::EncryptionFailed: return 500;
         case SendResult::Unavailable: return 503;
     }
@@ -2285,6 +2489,16 @@ static bool webStateAvailable(AsyncWebServerRequest* req, const StateLock& state
 }
 
 static void setupWeb() {
+    server.on("/delivery", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (!webAuth(req)) return;
+        String history;
+        {
+            StateLock state;
+            if (!webStateAvailable(req, state)) return;
+            history = deliveryHistoryText();
+        }
+        req->send(200, "text/plain; charset=utf-8", history);
+    });
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         String page;
@@ -2398,10 +2612,9 @@ static void setupWeb() {
             uint32_t hops[ONION_MAX_HOPS - 1];
             uint8_t nHops = hopsParam ? parseHops(hopsParam->value(), hops, ONION_MAX_HOPS - 1) : 0;
             if (msg.length() > MAX_MESSAGE_BYTES) { req->send(413, "text/plain", "msg long"); return; }
-            bool ok = onionSend(MSG_CHAT, target,
-                                (const uint8_t*)msg.c_str(), msg.length(),
-                                hops, nHops, ackParam && ackParam->value() == "1");
-            req->send(ok ? 200 : 400, "text/plain", ok ? "ok" : "onion fail");
+            const SendResult result = onionSend(MSG_CHAT, target, (const uint8_t*)msg.c_str(), msg.length(),
+                                                hops, nHops, ackParam && ackParam->value() == "1");
+            req->send(sendHttpStatus(result), "text/plain", sendResultText(result));
             return;
         }
         if (!broadcast && !emergency && type != "CHAT" && type != "SOS") {
@@ -2569,8 +2782,9 @@ static void serialProcessLine(const char* line) {
                 }
             }
             const char* msg = p2 + 1;
-            bool ok = onionSend(MSG_CHAT, target, (const uint8_t*)msg, strlen(msg), hops, nHops, true);
-            Serial.printf("[ONION] %s\n", ok ? "queued" : "FAIL");
+            const SendResult result = onionSend(MSG_CHAT, target, (const uint8_t*)msg, strlen(msg),
+                                                hops, nHops, true);
+            Serial.printf("[ONION] %s\n", result == SendResult::Accepted ? "queued" : sendResultText(result));
             break;
         }
         case 'M': {
@@ -2832,6 +3046,7 @@ void setup() {
 
     memset(g_pending, 0, sizeof(g_pending));
     memset(rxSlots, 0, sizeof(rxSlots));
+    memset(rxReceipts, 0, sizeof(rxReceipts));
     memset(outgoing, 0, sizeof(outgoing));
     memset(g_onionTrackers, 0, sizeof(g_onionTrackers));
     memset(g_bleCentrals, 0, sizeof(g_bleCentrals));
