@@ -16,6 +16,7 @@ Use two Heltec LoRa 32 V3.2 boards for the main run. Add a third board for the r
 - Disconnect all power from both boards, including any batteries. Restore power and capture each boot. Send `?`, `P`, `p` and `W` on both.
 - Expect `[BOOT] cold boot: reset completo RTC`, distinct IDs, `policy=manual wl=0 bl=0`, and `nessun peer`. Expect `[RADIO] ready`, `[KYBER] ready`, `[X25519] ready`, `[BLE] peripheral ready` and `[BOOT] pronto. digita '?' per i comandi`. Record the Wi-Fi AP and STA states and the actual `W` output.
 - Observe the OLED on both boards from power-up. Expect `Qorlyn boot...` followed by a readable screen with the correct node ID, `Pol: manual`, `Est:0 Pend:0` and `READY`. Capture a photo or video. Record any blank display, corruption, brownout or repeated reset.
+- Connect the bench computer to each board's `QORLYN-<ID>` access point in turn. Open `http://192.168.4.1`, sign in with the configured bench credentials and verify that the Web UI displays the same node ID and policy as the serial console. Record each result and disconnect the client before testing idle sleep.
 
 ### 2. BLE connection and manual Kyber handshake
 
@@ -63,6 +64,7 @@ Save a dated run record with the full commit SHA, clean/dirty tree status, build
 | Check | Result | Actual outcome and evidence |
 | --- | --- | --- |
 | Cold boot and idle OLED, A and B | | |
+| Wi-Fi access point and Web UI, A and B | | |
 | BLE link and handshake frames by transport | | |
 | Manual approval, peer state and X25519 exchange | | |
 | Direct chat both ways and OLED behavior | | |
