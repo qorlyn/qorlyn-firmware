@@ -40,6 +40,14 @@
 #include "mbedtls/gcm.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/ecdsa.h"
+#include "mbedtls/md.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/platform_util.h"
+extern "C" {
+#include "mbedtls/constant_time.h"
+}
+#include <Preferences.h>
 #include <RadioLib.h>
 #include <SPI.h>
 #include <WiFi.h>
@@ -112,6 +120,13 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define KYBER_PK_SIZE        800
 #define KYBER_SK_SIZE        1632
 #define KYBER_CT_SIZE        768
+static constexpr uint8_t AUTH_VERSION = 1;
+static constexpr size_t AUTH_NONCE_SIZE = 16;
+static constexpr size_t AUTH_HASH_SIZE = 32;
+static constexpr size_t AUTH_SCALAR_SIZE = 32;
+static constexpr size_t AUTH_PUB_SIZE = 65;
+static constexpr size_t AUTH_SIG_SIZE = 64;
+static constexpr size_t AUTH_PIN_LIMIT = 16;
 
 // X25519
 #define X25519_KEY_SIZE      32
@@ -153,7 +168,7 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define REQUEST_MIN_INTERVAL 2000UL
 
 // RTC magic per distinguere cold boot da warm reset
-#define RTC_MAGIC            0x514F524Cu
+#define RTC_MAGIC            0x514F5301u  // Invalidate sessions created before authentication.
 
 // ============================================================================
 // 3. TIPI
@@ -164,12 +179,12 @@ enum GMessageType : uint8_t {
     MSG_ACK              = 0x08,
     MSG_NACK             = 0x1B,
     MSG_CHAT             = 0x1C,
-    MSG_KYBER_PUBKEY     = 0x20,
-    MSG_KYBER_CIPHERTEXT = 0x21,
     MSG_ONION            = 0x22,
     MSG_ONION_ACK        = 0x23,
-    MSG_KYBER_REJECT     = 0x24,
-    MSG_X25519_PUBKEY    = 0x25
+    MSG_AUTH_HELLO       = 0x26,
+    MSG_AUTH_OFFER       = 0x27,
+    MSG_AUTH_FINISH      = 0x28,
+    MSG_AUTH_DONE        = 0x29
 };
 
 enum PacketFlags : uint8_t {
@@ -275,11 +290,67 @@ struct OnionTracker {
     unsigned long sentAt;
 };
 
+enum class AuthStage : uint8_t { HelloSent, ApproveHello, ApproveOffer, OfferSent, FinishSent };
+enum class AuthPinState : uint8_t { Unknown, Match, Changed };
+
+struct AuthHello {
+    uint8_t version;
+    uint8_t nonce[AUTH_NONCE_SIZE];
+    uint8_t identity[AUTH_PUB_SIZE];
+    uint8_t routeKey[X25519_KEY_SIZE];
+    uint8_t kemKey[KYBER_PK_SIZE];
+    uint8_t signature[AUTH_SIG_SIZE];
+};
+
+struct AuthOffer {
+    uint8_t version;
+    uint8_t initiatorNonce[AUTH_NONCE_SIZE];
+    uint8_t responderNonce[AUTH_NONCE_SIZE];
+    uint8_t helloHash[AUTH_HASH_SIZE];
+    uint8_t identity[AUTH_PUB_SIZE];
+    uint8_t routeKey[X25519_KEY_SIZE];
+    uint8_t ciphertext[KYBER_CT_SIZE];
+    uint8_t signature[AUTH_SIG_SIZE];
+};
+
+struct AuthConfirmation {
+    uint8_t version;
+    uint8_t initiatorNonce[AUTH_NONCE_SIZE];
+    uint8_t responderNonce[AUTH_NONCE_SIZE];
+    uint8_t previousHash[AUTH_HASH_SIZE];
+    uint8_t proof[AUTH_HASH_SIZE];
+    uint8_t signature[AUTH_SIG_SIZE];
+};
+
+static_assert(sizeof(AuthHello) == 978 && sizeof(AuthOffer) == 994 && sizeof(AuthConfirmation) == 161,
+              "Authentication wire layout changed");
+static_assert(sizeof(AuthHello) <= MAX_MESSAGE_BYTES && sizeof(AuthOffer) <= MAX_MESSAGE_BYTES &&
+              sizeof(AuthConfirmation) <= MAX_MESSAGE_BYTES, "Authentication frame budget exceeded");
+
 struct PendingPeer {
-    bool     active;
+    bool active;
+    AuthStage stage;
     uint32_t peerID;
-    uint8_t  pk[KYBER_PK_SIZE];
     unsigned long since;
+    uint8_t initiatorNonce[AUTH_NONCE_SIZE];
+    uint8_t responderNonce[AUTH_NONCE_SIZE];
+    uint8_t helloHash[AUTH_HASH_SIZE];
+    uint8_t offerHash[AUTH_HASH_SIZE];
+    uint8_t finishHash[AUTH_HASH_SIZE];
+    uint8_t identity[AUTH_PUB_SIZE];
+    uint8_t routeKey[X25519_KEY_SIZE];
+    uint8_t material[KYBER_PK_SIZE];  // Received Kyber public key or ciphertext, according to the stage.
+    uint8_t shared[AUTH_HASH_SIZE];  // New KEM secret until mutual key confirmation succeeds.
+};
+
+struct AuthPin {
+    uint32_t peerID;
+    uint8_t identity[AUTH_PUB_SIZE];
+};
+
+struct AuthStore {
+    uint8_t privateKey[AUTH_SCALAR_SIZE];
+    AuthPin pins[AUTH_PIN_LIMIT];
 };
 
 // ============================================================================
@@ -304,6 +375,16 @@ RTC_DATA_ATTR uint32_t    g_rtc_magic        = 0;
 
 uint32_t myID = 0;
 SemaphoreHandle_t stateMutex = nullptr;
+class AuthStateLock {
+public:
+    AuthStateLock() : locked(stateMutex && xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) == pdTRUE) {}
+    ~AuthStateLock() { if (locked) xSemaphoreGiveRecursive(stateMutex); }
+    explicit operator bool() const { return locked; }
+    AuthStateLock(const AuthStateLock&) = delete;
+    AuthStateLock& operator=(const AuthStateLock&) = delete;
+private:
+    bool locked;
+};
 QueueHandle_t     txQueue    = nullptr;
 QueueHandle_t     bleRxQueue = nullptr;
 TaskHandle_t      radioTaskHandle = nullptr;
@@ -315,6 +396,11 @@ AsyncWebServer    server(80);
 WiFiUDP           g_udp;
 
 PendingPeer      g_pending[PENDING_MAX];
+static Preferences g_authPrefs;
+static AuthStore g_authStore;
+static uint8_t g_authPublicKey[AUTH_PUB_SIZE];
+static bool g_authReady = false;
+static bool g_authIdentityCreated = false;
 IncomingMessage  rxSlots[RX_SLOT_COUNT];
 OutgoingMessage  outgoing[MAX_OUTGOING];
 OnionTracker     g_onionTrackers[ONION_TRACKER_SIZE];
@@ -690,10 +776,163 @@ static bool decryptGCM_AAD(const uint8_t* key, const GPacket& p,
 // ============================================================================
 // 10. KYBER
 // ============================================================================
+static bool authIdentityKey(bool generate) {
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point point;
+    mbedtls_mpi scalar;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&point);
+    mbedtls_mpi_init(&scalar);
+    int result = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1);
+    if (!result && generate) {
+        result = mbedtls_ecp_gen_keypair(&group, &scalar, &point, x25519_rng, nullptr);
+        if (!result) result = mbedtls_mpi_write_binary(&scalar, g_authStore.privateKey, AUTH_SCALAR_SIZE);
+    } else if (!result) {
+        result = mbedtls_mpi_read_binary(&scalar, g_authStore.privateKey, AUTH_SCALAR_SIZE);
+        if (!result) result = mbedtls_ecp_check_privkey(&group, &scalar);
+        if (!result) result = mbedtls_ecp_mul(&group, &point, &scalar, &group.G, x25519_rng, nullptr);
+    }
+    size_t written = 0;
+    if (!result) result = mbedtls_ecp_point_write_binary(&group, &point, MBEDTLS_ECP_PF_UNCOMPRESSED,
+                                                        &written, g_authPublicKey, AUTH_PUB_SIZE);
+    mbedtls_mpi_free(&scalar);
+    mbedtls_ecp_point_free(&point);
+    mbedtls_ecp_group_free(&group);
+    return !result && written == AUTH_PUB_SIZE;
+}
+
+static bool authCommitStore() {
+    if (g_authPrefs.putBytes("state", &g_authStore, sizeof(g_authStore)) == sizeof(g_authStore)) return true;
+    g_authReady = false;
+    Serial.println("[AUTH] NVS write failed; authentication unavailable");
+    return false;
+}
+
+static bool authLoadStore() {
+    if (!g_authPrefs.begin("q-auth-v1", false)) return false;
+    if (!g_authPrefs.isKey("state")) {
+        g_authIdentityCreated = authIdentityKey(true) && authCommitStore();
+        return g_authIdentityCreated;
+    }
+    if (g_authPrefs.getBytesLength("state") != sizeof(g_authStore) ||
+        g_authPrefs.getBytes("state", &g_authStore, sizeof(g_authStore)) != sizeof(g_authStore)) return false;
+    for (size_t i = 0; i < AUTH_PIN_LIMIT; i++) {
+        const AuthPin& pin = g_authStore.pins[i];
+        if (!pin.peerID) continue;
+        if (pin.peerID == BROADCAST_ID || pin.identity[0] != 4) return false;
+        for (size_t j = 0; j < i; j++) if (g_authStore.pins[j].peerID == pin.peerID) return false;
+    }
+    return authIdentityKey(false);
+}
+
+static AuthPin* authPinFor(uint32_t peer) {
+    if (!peer) return nullptr;
+    for (auto& pin : g_authStore.pins) if (pin.peerID == peer) return &pin;
+    return nullptr;
+}
+
+static AuthPinState authCheckPin(uint32_t peer, const uint8_t* identity) {
+    const AuthPin* pin = authPinFor(peer);
+    if (!pin) return AuthPinState::Unknown;
+    return memcmp(pin->identity, identity, AUTH_PUB_SIZE) == 0 ? AuthPinState::Match : AuthPinState::Changed;
+}
+
+static bool authFingerprint(const uint8_t* identity, char* out) {
+    uint8_t hash[AUTH_HASH_SIZE];
+    if (mbedtls_sha256(identity, AUTH_PUB_SIZE, hash, 0) != 0) return false;
+    const char digits[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < sizeof(hash); i++) {
+        out[2 * i] = digits[hash[i] >> 4];
+        out[2 * i + 1] = digits[hash[i] & 15];
+    }
+    out[2 * sizeof(hash)] = '\0';
+    return true;
+}
+
+static bool authFingerprintMatches(const uint8_t* identity, const char* expected) {
+    char actual[2 * AUTH_HASH_SIZE + 1];
+    if (!expected || strlen(expected) != sizeof(actual) - 1 || !authFingerprint(identity, actual)) return false;
+    for (size_t i = 0; i < sizeof(actual) - 1; i++) {
+        const char c = expected[i];
+        if ((c >= 'a' && c <= 'f' ? c - 'a' + 'A' : c) != actual[i]) return false;
+    }
+    return true;
+}
+
+static bool authTranscriptHash(uint8_t role, uint32_t sender, uint32_t target,
+                               const void* body, size_t len, uint8_t* hash) {
+    const uint8_t prefix[] = {
+        'Q', 'o', 'r', 'l', 'y', 'n', '-', 'A', 'U', 'T', 'H', G_VERSION, AUTH_VERSION, role,
+        (uint8_t)(sender >> 24), (uint8_t)(sender >> 16), (uint8_t)(sender >> 8), (uint8_t)sender,
+        (uint8_t)(target >> 24), (uint8_t)(target >> 16), (uint8_t)(target >> 8), (uint8_t)target
+    };
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    const bool ok = !mbedtls_sha256_starts(&ctx, 0) && !mbedtls_sha256_update(&ctx, prefix, sizeof(prefix)) &&
+                    !mbedtls_sha256_update(&ctx, (const uint8_t*)body, len) && !mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);
+    return ok;
+}
+
+static bool authSign(uint8_t role, uint32_t target, void* message, size_t len) {
+    uint8_t hash[AUTH_HASH_SIZE];
+    if (!g_authReady || len < AUTH_SIG_SIZE ||
+        !authTranscriptHash(role, myID, target, message, len - AUTH_SIG_SIZE, hash)) return false;
+    uint8_t* signature = (uint8_t*)message + len - AUTH_SIG_SIZE;
+    mbedtls_ecp_group group;
+    mbedtls_mpi scalar, r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_mpi_init(&scalar);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    const bool ok = !mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1) &&
+                    !mbedtls_mpi_read_binary(&scalar, g_authStore.privateKey, AUTH_SCALAR_SIZE) &&
+                    !mbedtls_ecdsa_sign(&group, &r, &s, &scalar, hash, sizeof(hash), x25519_rng, nullptr) &&
+                    !mbedtls_mpi_write_binary(&r, signature, AUTH_SCALAR_SIZE) &&
+                    !mbedtls_mpi_write_binary(&s, signature + AUTH_SCALAR_SIZE, AUTH_SCALAR_SIZE);
+    mbedtls_mpi_free(&s);
+    mbedtls_mpi_free(&r);
+    mbedtls_mpi_free(&scalar);
+    mbedtls_ecp_group_free(&group);
+    return ok;
+}
+
+static bool authVerify(const GPacket& frame, const void* message, size_t len, const uint8_t* identity) {
+    uint8_t hash[AUTH_HASH_SIZE];
+    if (len < AUTH_SIG_SIZE || identity[0] != 4 || !authTranscriptHash(frame.msgType, frame.senderID, frame.targetID,
+                                                message, len - AUTH_SIG_SIZE, hash)) return false;
+    const uint8_t* signature = (const uint8_t*)message + len - AUTH_SIG_SIZE;
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point point;
+    mbedtls_mpi r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&point);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    const bool ok = !mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1) &&
+                    !mbedtls_ecp_point_read_binary(&group, &point, identity, AUTH_PUB_SIZE) &&
+                    !mbedtls_ecp_check_pubkey(&group, &point) &&
+                    !mbedtls_mpi_read_binary(&r, signature, AUTH_SCALAR_SIZE) &&
+                    !mbedtls_mpi_read_binary(&s, signature + AUTH_SCALAR_SIZE, AUTH_SCALAR_SIZE) &&
+                    !mbedtls_ecdsa_verify(&group, hash, sizeof(hash), &point, &r, &s);
+    mbedtls_mpi_free(&s);
+    mbedtls_mpi_free(&r);
+    mbedtls_ecp_point_free(&point);
+    mbedtls_ecp_group_free(&group);
+    return ok;
+}
+
+static bool authHmac(uint8_t purpose, const uint8_t* shared, const uint8_t* transcript, uint8_t* out) {
+    uint8_t input[12 + AUTH_HASH_SIZE] = {'Q', 'o', 'r', 'l', 'y', 'n', '-', 'K', 'D', 'F', AUTH_VERSION, purpose};
+    memcpy(input + 12, transcript, AUTH_HASH_SIZE);
+    const auto* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    return md && mbedtls_md_hmac(md, shared, AUTH_HASH_SIZE, input, sizeof(input), out) == 0;
+}
+
 static void kyberEnsureKeypair() {
     if (g_kyber_ready) return;
     Serial.println("[KYBER] keypair...");
-    pqc_kyber512_keypair(g_kyber_pk, g_kyber_sk);
+    if (pqc_kyber512_keypair(g_kyber_pk, g_kyber_sk) != 0) return;
     g_kyber_ready = true;
     Serial.println("[KYBER] ready");
 }
@@ -812,7 +1051,7 @@ static PendingPeer* pendingAlloc() {
 
 static void pendingFree(uint32_t id) {
     PendingPeer* p = pendingFind(id);
-    if (p) memset(p, 0, sizeof(PendingPeer));
+    if (p) mbedtls_platform_zeroize(p, sizeof(*p));
 }
 
 static void peersSweep() {
@@ -838,7 +1077,7 @@ static void peersSweep() {
     }
     for (int i = 0; i < PENDING_MAX; i++) {
         if (g_pending[i].active && (t - g_pending[i].since > PENDING_TIMEOUT))
-            memset(&g_pending[i], 0, sizeof(PendingPeer));
+            mbedtls_platform_zeroize(&g_pending[i], sizeof(g_pending[i]));
     }
     xSemaphoreGiveRecursive(stateMutex);
 }
@@ -1106,12 +1345,12 @@ static void wifiDataTick() {
 static void wifiSetupSync() {
     WiFi.persistent(false);
     WiFi.setSleep(false);
-    WiFi.mode(WIFI_AP);
+    if (!WiFi.mode(WIFI_AP)) return;
     delay(200);
 
     char mySSID[24];
     sprintf(mySSID, "%s%08X", WIFI_SSID_PREFIX, myID);
-    WiFi.softAP(mySSID, WIFI_PASSWORD);
+    if (!WiFi.softAP(mySSID, WIFI_PASSWORD)) return;
     delay(500);
 
     Serial.printf("[WiFi] AP %s -> %s\n", mySSID, WiFi.softAPIP().toString().c_str());
@@ -1275,7 +1514,7 @@ static void bleCentralScanTask(void*) {
 
 static void bleSetup() {
     snprintf(g_bleName, sizeof(g_bleName), "%s-%08X", BLE_DEVICE_PREFIX, myID);
-    BLEDevice::init(g_bleName);
+    if (!BLEDevice::init(g_bleName)) return;
     BLEDevice::setMTU(517);
     g_bleServer = BLEDevice::createServer();
     g_bleServer->setCallbacks(new QorlynBleServerCB());
@@ -1393,10 +1632,12 @@ static void sendVia(ProtoType proto, const GPacket& p) {
     }
 }
 
+static bool authMessageType(uint8_t type);
+
 static void transmitFrame(GPacket& p) {
-    // Handshake (PK e CT): broadcast su tutti i proto attivi per affidabilita'.
+    // Handshake: use every active transport, keeping the signed sender and target IDs.
     // Il dedup sul ricevente scartera' i duplicati.
-    if (p.msgType == MSG_KYBER_PUBKEY || p.msgType == MSG_KYBER_CIPHERTEXT) {
+    if (authMessageType(p.msgType)) {
         bool sent = false;
         for (uint8_t i = 0; i < 3; i++) {
             ProtoType pt = (ProtoType)i;
@@ -1718,171 +1959,307 @@ static void handleOnionAckPacket(GPacket& frame, uint8_t* data, uint16_t len) {
 }
 
 // ============================================================================
-// 21. KEY EXCHANGE + HEARTBEAT X25519
+// 21. AUTHENTICATED KYBER HANDSHAKE
 // ============================================================================
-static void sendMyX25519To(uint32_t peerID) {
-    x25519EnsureKeypair();
-    if (!g_x25519_ready) return;
-    GPacket hb;
-    buildHeader(hb, MSG_HEARTBEAT, peerID, 1, 0, X25519_KEY_SIZE,
-                FLAG_RELAY_OK,
-                ++g_sessionCounter, g_sessionCounter++, DEFAULT_TTL);
-    memcpy(hb.payload, g_x25519_pk, X25519_KEY_SIZE);
-    transmitFrame(hb);
-    Serial.printf("[X25519] sent pk to %08X\n", peerID);
+static bool authMessageType(uint8_t type) {
+    return type >= MSG_AUTH_HELLO && type <= MSG_AUTH_DONE;
 }
 
-static void handleHeartbeatPayload(const uint8_t* data, uint16_t len, uint32_t sender) {
-    if (len < X25519_KEY_SIZE) return;
-    PeerSession* ps = peerFind(sender);
-    if (!ps || ps->state == PEER_NONE) return;
-    memcpy(ps->x25519_pk, data, X25519_KEY_SIZE);
-    ps->has_x25519_pk = true;
-    Serial.printf("[X25519] got pk from %08X\n", sender);
+static bool authQueueMessage(GMessageType role, uint32_t peer, const void* message, uint16_t len) {
+    if (!outgoingAlloc()) return false;
+    outgoingStart(role, peer, (const uint8_t*)message, len, FLAG_RELAY_OK);
+    return true;
 }
 
-static void handleKeyExchangePubKey(const uint8_t* data, uint16_t len, uint32_t remoteID) {
-    if (len != KYBER_PK_SIZE) return;
-    if (isBlocked(remoteID)) return;
-    PeerSession* ps = peerFind(remoteID);
-    if (ps && ps->state == PEER_ESTABLISHED) return;
+static bool authAwaitingApproval(const PendingPeer& pending) {
+    return pending.active && (pending.stage == AuthStage::ApproveHello || pending.stage == AuthStage::ApproveOffer);
+}
 
-    unsigned long t = nowMs();
-    if (ps && (t - ps->last_request_time < REQUEST_MIN_INTERVAL)) return;
+static void authPrintCandidate(const PendingPeer& pending) {
+    char fingerprint[2 * AUTH_HASH_SIZE + 1];
+    if (!authFingerprint(pending.identity, fingerprint)) return;
+    const char* status = authCheckPin(pending.peerID, pending.identity) == AuthPinState::Match
+        ? "pinned, approval pending" : "untrusted, compare fingerprint on the peer";
+    Serial.printf("[AUTH] %08X %s (%s)\n", (unsigned)pending.peerID, fingerprint, status);
+}
 
-    if (!ps) {
-        ps = peerGetOrCreate(remoteID);
-        if (!ps) return;
-    }
-    ps->last_request_time = t;
-    ps->last_activity = t;
-    ps->lastSeenProto = g_lastRxProto;
-
-    PendingPeer* pp = pendingFind(remoteID);
-    if (!pp) pp = pendingAlloc();
-    if (!pp) return;
-    pp->active = true;
-    pp->peerID = remoteID;
-    memcpy(pp->pk, data, KYBER_PK_SIZE);
-    pp->since = t;
-
-    bool accept = false;
+static bool authPolicyAccepts(uint32_t peer) {
     switch (g_policy) {
-        case POLICY_AUTO:      accept = true; break;
-        case POLICY_WHITELIST: accept = isWhitelisted(remoteID); break;
-        case POLICY_HYBRID:    accept = (countEstablished() < HYBRID_AUTO_LIMIT); break;
-        case POLICY_MANUAL:    accept = false; break;
-    }
-    ps->state = PEER_PENDING_IN;
-
-    if (accept) {
-        static uint8_t ct[KYBER_CT_SIZE];
-        uint8_t shared[32];
-        pqc_kyber512_encapsulate(ct, shared, pp->pk);
-        memcpy(ps->shared_secret, shared, 32);
-        ps->state = PEER_ESTABLISHED;
-        ps->tx_seq = 1;
-        ps->last_rx_seq = 0;
-        ps->lastSeenProto = g_lastRxProto;
-        pendingFree(remoteID);
-        outgoingStart(MSG_KYBER_CIPHERTEXT, remoteID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK, true);
-        Serial.printf("[KYBER] auto-accept %08X\n", remoteID);
-        updateUI("SECURE", "auto");
-        sendMyX25519To(remoteID);
-    } else {
-        Serial.printf("[KYBER] PENDING %08X\n", remoteID);
-        updateUI("PENDING", "richiesta peer");
+        case POLICY_AUTO: return true;
+        case POLICY_WHITELIST: return isWhitelisted(peer);
+        case POLICY_HYBRID: return countEstablished() < HYBRID_AUTO_LIMIT;
+        default: return false;
     }
 }
 
-static void handleKeyExchangeCiphertext(const uint8_t* data, uint16_t len, uint32_t remoteID) {
-    if (len != KYBER_CT_SIZE) return;
-    if (!g_kyber_ready) return;
-    if (isBlocked(remoteID)) return;
-    PeerSession* ps = peerFind(remoteID);
-    if (!ps || ps->state != PEER_PENDING_OUT) return;
-    uint8_t shared[32];
-    pqc_kyber512_decapsulate(shared, data, g_kyber_sk);
-    memcpy(ps->shared_secret, shared, 32);
-    ps->state = PEER_ESTABLISHED;
-    ps->tx_seq = 1;
-    ps->last_rx_seq = 0;
-    ps->last_activity = nowMs();
-    ps->lastSeenProto = g_lastRxProto;
-    Serial.printf("[KYBER] ESTABLISHED with %08X\n", remoteID);
-    updateUI("SECURE", "sessione attiva");
-    sendMyX25519To(remoteID);
+static bool authCreateConfirmation(AuthConfirmation& confirmation, GMessageType role, const PendingPeer& pending,
+                                   const uint8_t* previousHash, const uint8_t* shared) {
+    confirmation.version = AUTH_VERSION;
+    memcpy(confirmation.initiatorNonce, pending.initiatorNonce, AUTH_NONCE_SIZE);
+    memcpy(confirmation.responderNonce, pending.responderNonce, AUTH_NONCE_SIZE);
+    memcpy(confirmation.previousHash, previousHash, AUTH_HASH_SIZE);
+    return authHmac(role, shared, previousHash, confirmation.proof) &&
+           authSign(role, pending.peerID, &confirmation, sizeof(confirmation));
+}
+
+static bool authCheckConfirmation(const GPacket& frame, const AuthConfirmation& confirmation,
+                                  const PendingPeer& pending, const uint8_t* previousHash) {
+    if (confirmation.version != AUTH_VERSION ||
+        memcmp(confirmation.initiatorNonce, pending.initiatorNonce, AUTH_NONCE_SIZE) ||
+        memcmp(confirmation.responderNonce, pending.responderNonce, AUTH_NONCE_SIZE) ||
+        memcmp(confirmation.previousHash, previousHash, AUTH_HASH_SIZE) ||
+        authCheckPin(pending.peerID, pending.identity) != AuthPinState::Match ||
+        !authVerify(frame, &confirmation, sizeof(confirmation), pending.identity)) return false;
+
+    uint8_t expected[AUTH_HASH_SIZE];
+    return authHmac(frame.msgType, pending.shared, previousHash, expected) &&
+           mbedtls_ct_memcmp(expected, confirmation.proof, sizeof(expected)) == 0;
+}
+
+static bool authSendOffer(PendingPeer& pending) {
+    if (!g_authReady || isBlocked(pending.peerID) ||
+        authCheckPin(pending.peerID, pending.identity) != AuthPinState::Match || !outgoingAlloc()) return false;
+
+    AuthOffer offer = {};
+    offer.version = AUTH_VERSION;
+    memcpy(offer.initiatorNonce, pending.initiatorNonce, AUTH_NONCE_SIZE);
+    esp_fill_random(offer.responderNonce, AUTH_NONCE_SIZE);
+    memcpy(offer.helloHash, pending.helloHash, AUTH_HASH_SIZE);
+    memcpy(offer.identity, g_authPublicKey, AUTH_PUB_SIZE);
+    memcpy(offer.routeKey, g_x25519_pk, X25519_KEY_SIZE);
+    uint8_t shared[AUTH_HASH_SIZE];
+    uint8_t digest[AUTH_HASH_SIZE];
+    const bool sent = pqc_kyber512_encapsulate(offer.ciphertext, shared, pending.material) == 0 &&
+                      authSign(MSG_AUTH_OFFER, pending.peerID, &offer, sizeof(offer)) &&
+                      authTranscriptHash(MSG_AUTH_OFFER, myID, pending.peerID, &offer, sizeof(offer), digest) &&
+                      authQueueMessage(MSG_AUTH_OFFER, pending.peerID, &offer, sizeof(offer));
+    if (sent) {
+        memcpy(pending.responderNonce, offer.responderNonce, AUTH_NONCE_SIZE);
+        memcpy(pending.offerHash, digest, AUTH_HASH_SIZE);
+        memcpy(pending.shared, shared, AUTH_HASH_SIZE);
+        pending.stage = AuthStage::OfferSent;
+        pending.since = nowMs();
+    }
+    mbedtls_platform_zeroize(shared, sizeof(shared));
+    return sent;
+}
+
+static bool authSendFinish(PendingPeer& pending) {
+    if (!g_authReady || isBlocked(pending.peerID) ||
+        authCheckPin(pending.peerID, pending.identity) != AuthPinState::Match || !outgoingAlloc()) return false;
+
+    AuthConfirmation finish = {};
+    uint8_t shared[AUTH_HASH_SIZE];
+    uint8_t digest[AUTH_HASH_SIZE];
+    const bool sent = pqc_kyber512_decapsulate(shared, pending.material, g_kyber_sk) == 0 &&
+                      authCreateConfirmation(finish, MSG_AUTH_FINISH, pending, pending.offerHash, shared) &&
+                      authTranscriptHash(MSG_AUTH_FINISH, myID, pending.peerID, &finish, sizeof(finish), digest) &&
+                      authQueueMessage(MSG_AUTH_FINISH, pending.peerID, &finish, sizeof(finish));
+    if (sent) {
+        memcpy(pending.finishHash, digest, AUTH_HASH_SIZE);
+        memcpy(pending.shared, shared, AUTH_HASH_SIZE);
+        pending.stage = AuthStage::FinishSent;
+        pending.since = nowMs();
+    }
+    mbedtls_platform_zeroize(shared, sizeof(shared));
+    return sent;
 }
 
 static bool initiateHandshake(uint32_t target) {
-    if (target == BROADCAST_ID || target == myID) {
-        Serial.println(F("[KYBER] target non valido"));
-        return false;
-    }
-    if (isBlocked(target)) {
-        Serial.printf("[KYBER] target %08X bloccato\n", target);
-        return false;
-    }
+    if (!g_authReady || !target || target == BROADCAST_ID || target == myID || isBlocked(target) ||
+        pendingFind(target) || !outgoingAlloc()) return false;
+    PendingPeer* pending = pendingAlloc();
+    if (!pending) return false;
 
-    PeerSession* ps = peerFind(target);
-    if (ps) {
-        if (ps->state == PEER_ESTABLISHED) {
-            Serial.printf("[KYBER] %08X gia' established, skip\n", target);
-            return false;
-        }
-        if (ps->state == PEER_PENDING_OUT) {
-            Serial.printf("[KYBER] %08X gia' pending-out, skip\n", target);
-            return false;
-        }
-    }
-    if (!ps) {
-        ps = peerGetOrCreate(target);
-        if (!ps) return false;
-    } else {
-        pendingFree(target);
-    }
-    ps->state = PEER_PENDING_OUT;
-    ps->last_activity = nowMs();
-    ps->last_request_time = nowMs();
+    AuthHello hello = {};
+    hello.version = AUTH_VERSION;
+    esp_fill_random(hello.nonce, AUTH_NONCE_SIZE);
+    memcpy(hello.identity, g_authPublicKey, AUTH_PUB_SIZE);
+    memcpy(hello.routeKey, g_x25519_pk, X25519_KEY_SIZE);
+    memcpy(hello.kemKey, g_kyber_pk, KYBER_PK_SIZE);
+    uint8_t digest[AUTH_HASH_SIZE];
+    if (!authSign(MSG_AUTH_HELLO, target, &hello, sizeof(hello)) ||
+        !authTranscriptHash(MSG_AUTH_HELLO, myID, target, &hello, sizeof(hello), digest) ||
+        !authQueueMessage(MSG_AUTH_HELLO, target, &hello, sizeof(hello))) return false;
 
-    kyberEnsureKeypair();
-    Serial.printf("[KYBER] init -> %08X\n", target);
-    outgoingStart(MSG_KYBER_PUBKEY, target, g_kyber_pk, KYBER_PK_SIZE, FLAG_RELAY_OK, true);
-    updateUI("HANDSHAKE", "attesa CT");
+    *pending = {};
+    pending->active = true;
+    pending->stage = AuthStage::HelloSent;
+    pending->peerID = target;
+    pending->since = nowMs();
+    memcpy(pending->initiatorNonce, hello.nonce, AUTH_NONCE_SIZE);
+    memcpy(pending->helloHash, digest, AUTH_HASH_SIZE);
+    Serial.printf("[AUTH] HELLO to %08X\n", (unsigned)target);
+    updateUI("HANDSHAKE", "attesa offerta");
     return true;
 }
 
-static bool peerAcceptPending(uint32_t peerID) {
-    PendingPeer* pp = pendingFind(peerID);
-    PeerSession* ps = peerFind(peerID);
-    if (!pp || !ps || ps->state != PEER_PENDING_IN) return false;
+static void handleAuthHello(const GPacket& frame, const AuthHello& hello) {
+    const uint32_t peer = frame.senderID;
+    const AuthPinState pin = authCheckPin(peer, hello.identity);
+    if (pin == AuthPinState::Changed) {
+        Serial.printf("[AUTH] changed identity rejected for %08X\n", (unsigned)peer);
+        return;
+    }
+    if (hello.version != AUTH_VERSION || !authVerify(frame, &hello, sizeof(hello), hello.identity)) return;
 
-    static uint8_t ct[KYBER_CT_SIZE];
-    uint8_t shared[32];
-    pqc_kyber512_encapsulate(ct, shared, pp->pk);
-    memcpy(ps->shared_secret, shared, 32);
-    ps->state = PEER_ESTABLISHED;
-    ps->tx_seq = 1;
-    ps->last_rx_seq = 0;
-    ps->last_activity = nowMs();
-    pendingFree(peerID);
-    outgoingStart(MSG_KYBER_CIPHERTEXT, peerID, ct, KYBER_CT_SIZE, FLAG_RELAY_OK, true);
-    Serial.printf("[KYBER] ACCEPT %08X\n", peerID);
-    updateUI("ACCEPT", "peer OK");
-    sendMyX25519To(peerID);
+    PendingPeer* pending = pendingFind(peer);
+    // Simultaneous starts choose the lower ID as initiator. Never replace any other live exchange.
+    if (pending && (pending->stage != AuthStage::HelloSent || myID < peer)) return;
+    if (!pending) pending = pendingAlloc();
+    uint8_t digest[AUTH_HASH_SIZE];
+    if (!pending || !authTranscriptHash(MSG_AUTH_HELLO, peer, myID, &hello, sizeof(hello), digest)) return;
+
+    *pending = {};
+    pending->active = true;
+    pending->peerID = peer;
+    pending->stage = AuthStage::ApproveHello;
+    pending->since = nowMs();
+    memcpy(pending->initiatorNonce, hello.nonce, AUTH_NONCE_SIZE);
+    memcpy(pending->helloHash, digest, AUTH_HASH_SIZE);
+    memcpy(pending->identity, hello.identity, AUTH_PUB_SIZE);
+    memcpy(pending->routeKey, hello.routeKey, X25519_KEY_SIZE);
+    memcpy(pending->material, hello.kemKey, KYBER_PK_SIZE);
+    if (pin != AuthPinState::Match || !authPolicyAccepts(peer) || !authSendOffer(*pending)) authPrintCandidate(*pending);
+}
+
+static void handleAuthOffer(const GPacket& frame, const AuthOffer& offer) {
+    PendingPeer* pending = pendingFind(frame.senderID);
+    if (!pending || pending->stage != AuthStage::HelloSent || offer.version != AUTH_VERSION ||
+        memcmp(pending->initiatorNonce, offer.initiatorNonce, AUTH_NONCE_SIZE) ||
+        memcmp(pending->helloHash, offer.helloHash, AUTH_HASH_SIZE)) return;
+
+    const AuthPinState pin = authCheckPin(frame.senderID, offer.identity);
+    if (pin == AuthPinState::Changed) {
+        Serial.printf("[AUTH] changed identity rejected for %08X\n", (unsigned)frame.senderID);
+        return;
+    }
+    uint8_t digest[AUTH_HASH_SIZE];
+    if (!authVerify(frame, &offer, sizeof(offer), offer.identity) ||
+        !authTranscriptHash(MSG_AUTH_OFFER, frame.senderID, myID, &offer, sizeof(offer), digest)) return;
+
+    pending->stage = AuthStage::ApproveOffer;
+    pending->since = nowMs();
+    memcpy(pending->responderNonce, offer.responderNonce, AUTH_NONCE_SIZE);
+    memcpy(pending->offerHash, digest, AUTH_HASH_SIZE);
+    memcpy(pending->identity, offer.identity, AUTH_PUB_SIZE);
+    memcpy(pending->routeKey, offer.routeKey, X25519_KEY_SIZE);
+    memcpy(pending->material, offer.ciphertext, KYBER_CT_SIZE);
+    if (pin != AuthPinState::Match || !authSendFinish(*pending)) authPrintCandidate(*pending);
+}
+
+static PeerSession* authSessionSlot(uint32_t peer) {
+    if (auto* existing = peerFind(peer)) return existing;
+    for (auto& session : peers) if (session.state == PEER_NONE) return &session;
+    return nullptr;
+}
+
+static void authInstallSession(PeerSession& session, const PendingPeer& pending, const uint8_t* key) {
+    session = {};
+    session.peerID = pending.peerID;
+    session.state = PEER_ESTABLISHED;
+    session.tx_seq = 1;
+    session.last_activity = nowMs();
+    session.lastSeenProto = g_lastRxProto;
+    memcpy(session.shared_secret, key, AUTH_HASH_SIZE);
+    memcpy(session.x25519_pk, pending.routeKey, X25519_KEY_SIZE);
+    session.has_x25519_pk = true;
+    Serial.printf("[AUTH] ESTABLISHED with %08X\n", (unsigned)pending.peerID);
+    updateUI("SECURE", "sessione autenticata");
+}
+
+static void handleAuthConfirmation(const GPacket& frame, const AuthConfirmation& confirmation) {
+    PendingPeer* pending = pendingFind(frame.senderID);
+    const bool finish = frame.msgType == MSG_AUTH_FINISH;
+    if (!pending || pending->stage != (finish ? AuthStage::OfferSent : AuthStage::FinishSent) ||
+        !authCheckConfirmation(frame, confirmation, *pending, finish ? pending->offerHash : pending->finishHash))
+        return;
+
+    PeerSession* slot = authSessionSlot(frame.senderID);
+    if (!slot) return;
+    uint8_t key[AUTH_HASH_SIZE];
+    // A distinct purpose separates the AES traffic key from the two confirmation proofs.
+    bool ready = authHmac(0x80, pending->shared, pending->offerHash, key);
+    if (ready && finish) {
+        uint8_t digest[AUTH_HASH_SIZE];
+        AuthConfirmation done = {};
+        ready = authTranscriptHash(MSG_AUTH_FINISH, frame.senderID, myID, &confirmation, sizeof(confirmation), digest) &&
+                authCreateConfirmation(done, MSG_AUTH_DONE, *pending, digest, pending->shared) &&
+                authQueueMessage(MSG_AUTH_DONE, pending->peerID, &done, sizeof(done));
+    }
+    if (ready) {
+        authInstallSession(*slot, *pending, key);
+        pendingFree(frame.senderID);
+    }
+    mbedtls_platform_zeroize(key, sizeof(key));
+}
+
+static void handleAuthHandshake(const GPacket& frame, const uint8_t* data, uint16_t len) {
+    if (!g_authReady || frame.version != G_VERSION || frame.targetID != myID || !frame.senderID ||
+        frame.senderID == myID || frame.senderID == BROADCAST_ID || isBlocked(frame.senderID)) return;
+    if (frame.msgType == MSG_AUTH_HELLO && len == sizeof(AuthHello)) {
+        AuthHello hello;
+        memcpy(&hello, data, sizeof(hello));
+        handleAuthHello(frame, hello);
+    } else if (frame.msgType == MSG_AUTH_OFFER && len == sizeof(AuthOffer)) {
+        AuthOffer offer;
+        memcpy(&offer, data, sizeof(offer));
+        handleAuthOffer(frame, offer);
+    } else if ((frame.msgType == MSG_AUTH_FINISH || frame.msgType == MSG_AUTH_DONE) && len == sizeof(AuthConfirmation)) {
+        AuthConfirmation confirmation;
+        memcpy(&confirmation, data, sizeof(confirmation));
+        handleAuthConfirmation(frame, confirmation);
+    }
+}
+
+static bool peerAcceptPending(uint32_t peer) {
+    PendingPeer* pending = pendingFind(peer);
+    if (!pending || !authAwaitingApproval(*pending) || authCheckPin(peer, pending->identity) != AuthPinState::Match)
+        return false;
+    return pending->stage == AuthStage::ApproveHello ? authSendOffer(*pending) : authSendFinish(*pending);
+}
+
+static bool peerTrustPending(uint32_t peer, const char* fingerprint) {
+    const PendingPeer* pending = pendingFind(peer);
+    if (!g_authReady || !pending || !authAwaitingApproval(*pending) || isBlocked(peer) ||
+        authCheckPin(peer, pending->identity) != AuthPinState::Unknown ||
+        !authFingerprintMatches(pending->identity, fingerprint)) return false;
+
+    for (auto& pin : g_authStore.pins) {
+        if (pin.peerID) continue;
+        pin.peerID = peer;
+        memcpy(pin.identity, pending->identity, AUTH_PUB_SIZE);
+        if (!authCommitStore()) {
+            pin = {};
+            return false;
+        }
+        if (!peerAcceptPending(peer)) Serial.println("[AUTH] pin saved; retry approval with a or the Web UI");
+        return true;
+    }
+    Serial.println("[AUTH] pin storage full");
+    return false;
+}
+
+static bool peerUntrust(uint32_t peer) {
+    AuthPin* pin = authPinFor(peer);
+    if (!g_authReady || !pin) return false;
+    const AuthPin previous = *pin;
+    *pin = {};
+    if (!authCommitStore()) {
+        *pin = previous;
+        return false;
+    }
+    for (auto& item : outgoing) {
+        if (item.active && item.targetID == peer && authMessageType(item.msgType)) outgoingFree(&item);
+    }
+    peerForget(peer);
     return true;
 }
 
-static bool peerRejectPending(uint32_t peerID) {
-    pendingFree(peerID);
-    PeerSession* ps = peerFind(peerID);
-    if (ps && ps->state == PEER_PENDING_IN) memset(ps, 0, sizeof(PeerSession));
-
-    GPacket p;
-    buildHeader(p, MSG_KYBER_REJECT, peerID, 1, 0, 0,
-                FLAG_RELAY_OK, ++g_sessionCounter, g_sessionCounter++, DEFAULT_TTL);
-    transmitFrame(p);
-    Serial.printf("[KYBER] REJECT %08X\n", peerID);
+static bool peerRejectPending(uint32_t peer) {
+    if (!pendingFind(peer)) return false;
+    pendingFree(peer);
+    Serial.printf("[AUTH] local exchange canceled for %08X\n", (unsigned)peer);
     return true;
 }
 
@@ -1897,14 +2274,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 
     if (type == MSG_ONION) { handleOnionLayer(sender, data, len); return; }
     if (type == MSG_ONION_ACK) { handleOnionAckPacket(frame, data, len); return; }
-    if (type == MSG_KYBER_PUBKEY) { handleKeyExchangePubKey(data, len, sender); return; }
-    if (type == MSG_KYBER_CIPHERTEXT) { handleKeyExchangeCiphertext(data, len, sender); return; }
-    if (type == MSG_KYBER_REJECT) {
-        PeerSession* ps = peerFind(sender);
-        if (ps && ps->state == PEER_PENDING_OUT) memset(ps, 0, sizeof(PeerSession));
-        updateUI("REJECT", "peer rifiutato");
-        return;
-    }
+    if (authMessageType(type)) { handleAuthHandshake(frame, data, len); return; }
     if (type == MSG_ACK) {
         if (len < 3) return;
         uint16_t sess = (data[0] << 8) | data[1];
@@ -1914,10 +2284,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
     }
     if (type == MSG_NACK) return;
 
-    if (type == MSG_HEARTBEAT) {
-        if (len >= X25519_KEY_SIZE) handleHeartbeatPayload(data, len, sender);
-        return;
-    }
+    if (type == MSG_HEARTBEAT) return;  // Presence only. Routing keys require authenticated key exchange.
 
     const uint8_t* plain = data;
     uint16_t plainLen = len;
@@ -1959,11 +2326,13 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 // 23. RICEZIONE
 // ============================================================================
 static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
+    AuthStateLock state;
+    if (!state) return;
     g_lastRxProto = (uint8_t)src;
 
     if (p.targetID != BROADCAST_ID && p.senderID != myID && isBlocked(p.senderID)) return;
 
-    if (p.senderID != myID && (ProtoType)p.originProto == src) {
+    if (!authMessageType(p.msgType) && p.senderID != myID && (ProtoType)p.originProto == src) {
         PeerSession* ps = peerFind(p.senderID);
         if (ps && ps->state != PEER_NONE) ps->lastSeenProto = (uint8_t)src;
     }
@@ -2047,15 +2416,12 @@ static unsigned long lastHeartbeat = 0;
 static void heartbeatTick() {
     if (nowMs() - lastHeartbeat < HEARTBEAT_INTERVAL_MS) return;
     lastHeartbeat = nowMs();
-    x25519EnsureKeypair();
-
-    outgoingStart(MSG_HEARTBEAT, BROADCAST_ID, g_x25519_pk, X25519_KEY_SIZE, FLAG_RELAY_OK);
+    outgoingStart(MSG_HEARTBEAT, BROADCAST_ID, nullptr, 0, FLAG_RELAY_OK);
 
     GPacket hb;
-    buildHeader(hb, MSG_HEARTBEAT, BROADCAST_ID, 1, 0, X25519_KEY_SIZE,
+    buildHeader(hb, MSG_HEARTBEAT, BROADCAST_ID, 1, 0, 0,
                 FLAG_RELAY_OK | FLAG_BROADCAST,
                 ++g_sessionCounter, g_sessionCounter++, DEFAULT_TTL);
-    memcpy(hb.payload, g_x25519_pk, X25519_KEY_SIZE);
     if (g_wifiReady) { hb.originProto = PROTO_WIFI; wifiSend(hb); }
     if (protoReady(PROTO_BT)) { hb.originProto = PROTO_BT; bleSend(hb); }
 }
@@ -2108,25 +2474,34 @@ static String pageMain() {
     h += " | WiFi:"; h += g_wifiReady ? (WiFi.status()==WL_CONNECTED ? "STA+AP" : "AP") : "off";
     h += " | BLE:";  h += (g_btReady && g_bleCentralConnected) ? "conn" : (g_btReady ? "adv" : "off");
     h += " | Policy: "; h += policyName(g_policy); h += "</div>";
+    char identityFingerprint[2 * AUTH_HASH_SIZE + 1];
+    h += "<div class='card'>Fingerprint SHA-256 locale <div class='mono' style='overflow-wrap:anywhere'>";
+    h += g_authReady && authFingerprint(g_authPublicKey, identityFingerprint) ? identityFingerprint : "non disponibile";
+    h += "</div></div>";
 
     h += "<div class='card'><h3>PENDING</h3>";
     bool any = false;
-    for (int i = 0; i < MAX_PEERS; i++) {
-        if (peers[i].state == PEER_PENDING_IN) {
-            any = true;
-            char b[16]; sprintf(b, "%08X", peers[i].peerID);
-            h += "<div class='row'><span class='mono'>"; h += b; h += " pending-in</span><span>";
+    for (const auto& pending : g_pending) {
+        if (!pending.active) continue;
+        any = true;
+        char b[16]; snprintf(b, sizeof(b), "%08X", (unsigned)pending.peerID);
+        h += "<div class='row'><div class='mono' style='overflow-wrap:anywhere'>"; h += b;
+        const bool approval = authAwaitingApproval(pending);
+        const bool pinned = approval && authCheckPin(pending.peerID, pending.identity) == AuthPinState::Match;
+        if (approval) {
+            char fingerprint[2 * AUTH_HASH_SIZE + 1];
+            h += "<br>"; h += authFingerprint(pending.identity, fingerprint) ? fingerprint : "non disponibile";
+            h += pinned ? "<br>Identita registrata" : "<br>Confronta il fingerprint sul peer e usa TRUST via seriale";
+        } else {
+            h += " attesa handshake";
+        }
+        h += "</div><span>";
+        if (pinned) {
             h += "<button class='ok' onclick=\"a('/approve?id="; h += b; h += "')\">accetta</button>";
-            h += "<button class='warn' onclick=\"a('/reject?id="; h += b; h += "')\">rifiuta</button>";
-            h += "<button class='danger' onclick=\"a('/block?id="; h += b; h += "')\">blocca</button>";
-            h += "</span></div>";
         }
-        if (peers[i].state == PEER_PENDING_OUT) {
-            any = true;
-            char b[16]; sprintf(b, "%08X", peers[i].peerID);
-            h += "<div class='row'><span class='mono'>"; h += b; h += " pending-out</span>";
-            h += "<span><button class='warn' onclick=\"a('/forget?id="; h += b; h += "')\">annulla</button></span></div>";
-        }
+        h += "<button class='warn' onclick=\"a('/reject?id="; h += b; h += "')\">annulla</button>";
+        h += "<button class='danger' onclick=\"a('/block?id="; h += b; h += "')\">blocca</button>";
+        h += "</span></div>";
     }
     if (!any) h += "<div class='hint'>nessuna</div>";
     h += "</div>";
@@ -2204,11 +2579,15 @@ static String pageMain() {
 static void setupWeb() {
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         lastActivity = nowMs();
         req->send(200, "text/html", pageMain());
     });
     server.on("/approve", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         bool ok = peerAcceptPending(id);
@@ -2216,6 +2595,8 @@ static void setupWeb() {
     });
     server.on("/reject", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         bool ok = peerRejectPending(id);
@@ -2223,12 +2604,16 @@ static void setupWeb() {
     });
     server.on("/forget", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         peerForget(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/block", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         peerForget(id); addBlocklist(id); removeWhitelist(id);
@@ -2236,12 +2621,16 @@ static void setupWeb() {
     });
     server.on("/unblock", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         removeBlocklist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/policy", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("p")) { req->send(400,"text/plain","no p"); return; }
         int v = atoi(req->getParam("p")->value().c_str());
         if (v < 0 || v > 3) { req->send(400,"text/plain","bad"); return; }
@@ -2250,6 +2639,8 @@ static void setupWeb() {
     });
     server.on("/wl_add", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
         if (isBlocked(id)) { req->send(400,"text/plain","blocked"); return; }
@@ -2258,12 +2649,16 @@ static void setupWeb() {
     });
     server.on("/wl_del", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         removeWhitelist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/send", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
+        AuthStateLock state;
+        if (!state) { req->send(503, "text/plain", "state unavailable"); return; }
         lastActivity = nowMs();
         if (!req->hasParam("type", true) || !req->hasParam("target", true)) {
             req->send(400,"text/plain","param"); return;
@@ -2328,18 +2723,21 @@ static size_t s_cmdLen = 0;
 
 static bool parseHex32(const char* s, uint32_t* out) {
     if (!s || !*s) return false;
-    char* endp = nullptr;
-    uint32_t v = strtoul(s, &endp, 16);
-    if (endp == s || *endp != 0) return false;
-    *out = v;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    const size_t len = strlen(s);
+    if (!len || len > 8 || strspn(s, "0123456789abcdefABCDEF") != len) return false;
+    *out = strtoul(s, nullptr, 16);
     return true;
 }
 
 static void serialHelp() {
     Serial.println(F("--- Qorlyn serial commands ---"));
-    Serial.println(F("H <id>            handshake verso id"));
-    Serial.println(F("a / r             accept / reject primo pending"));
-    Serial.println(F("A                 lista pending-in"));
+    Serial.println(F("H <id>            handshake autenticato verso id"));
+    Serial.println(F("IDENTITY          fingerprint SHA-256 locale"));
+    Serial.println(F("TRUST <id> <fingerprint>  registra chiave verificata fuori banda"));
+    Serial.println(F("UNTRUST <id>      elimina il pin e la sessione"));
+    Serial.println(F("a / r             approva chiave gia registrata / annulla primo pending"));
+    Serial.println(F("A                 lista fingerprint in attesa"));
     Serial.println(F("C <id> <msg>      chat cifrata (o plaintext se no sessione)"));
     Serial.println(F("S <id>            SOS medico"));
     Serial.println(F("B <msg>           broadcast chat"));
@@ -2362,6 +2760,39 @@ static void serialHelp() {
 static void serialProcessLine(const char* line) {
     while (*line == ' ' || *line == '\t') line++;
     if (!*line) return;
+    if (strcmp(line, "IDENTITY") == 0) {
+        char fingerprint[2 * AUTH_HASH_SIZE + 1];
+        if (g_authReady && authFingerprint(g_authPublicKey, fingerprint))
+            Serial.printf("[AUTH] %08X %s\n", (unsigned)myID, fingerprint);
+        else Serial.println(F("[AUTH] identita non disponibile"));
+        return;
+    }
+    if (strncmp(line, "TRUST ", 6) == 0) {
+        const char* args = line + 6;
+        args += strspn(args, " \t");
+        const size_t idLen = strcspn(args, " \t");
+        char idText[11];
+        uint32_t peer;
+        if (!args[idLen] || idLen >= sizeof(idText)) {
+            Serial.println(F("uso: TRUST <id_hex> <fingerprint_SHA256>"));
+            return;
+        }
+        memcpy(idText, args, idLen);
+        idText[idLen] = '\0';
+        const char* fingerprint = args + idLen;
+        fingerprint += strspn(fingerprint, " \t");
+        Serial.println(parseHex32(idText, &peer) && peerTrustPending(peer, fingerprint)
+            ? F("[AUTH] pin salvato") : F("[AUTH] TRUST rifiutato"));
+        return;
+    }
+    if (strncmp(line, "UNTRUST ", 8) == 0) {
+        uint32_t peer;
+        const char* id = line + 8;
+        id += strspn(id, " \t");
+        Serial.println(parseHex32(id, &peer) && peerUntrust(peer)
+            ? F("[AUTH] pin e sessione eliminati") : F("[AUTH] UNTRUST rifiutato"));
+        return;
+    }
     char cmd = line[0];
     const char* a1 = line + 1;
     while (*a1 == ' ' || *a1 == '\t') a1++;
@@ -2370,29 +2801,33 @@ static void serialProcessLine(const char* line) {
         case 'H': {
             uint32_t id;
             if (!parseHex32(a1, &id)) { Serial.println(F("uso: H <id_hex>")); return; }
-            initiateHandshake(id);
+            if (!initiateHandshake(id)) Serial.println(F("[AUTH] impossibile avviare lo scambio"));
             break;
         }
         case 'a': {
             bool any = false;
-            for (int i = 0; i < MAX_PEERS; i++)
-                if (peers[i].state == PEER_PENDING_IN) { peerAcceptPending(peers[i].peerID); any = true; break; }
-            if (!any) Serial.println(F("nessun pending da accettare"));
+            for (const auto& candidate : g_pending) {
+                if (authAwaitingApproval(candidate) && peerAcceptPending(candidate.peerID)) { any = true; break; }
+            }
+            if (!any) Serial.println(F("nessun pending con pin; usa A e TRUST dopo verifica"));
             break;
         }
         case 'r': {
             bool any = false;
-            for (int i = 0; i < MAX_PEERS; i++)
-                if (peers[i].state == PEER_PENDING_IN) { peerRejectPending(peers[i].peerID); any = true; break; }
+            for (const auto& candidate : g_pending) {
+                if (candidate.active && peerRejectPending(candidate.peerID)) { any = true; break; }
+            }
             if (!any) Serial.println(F("nessun pending da rifiutare"));
             break;
         }
         case 'A': {
-            int idx = 0;
-            for (int i = 0; i < MAX_PEERS; i++)
-                if (peers[i].state == PEER_PENDING_IN)
-                    Serial.printf("[%d] pending-in %08X\n", idx++, peers[i].peerID);
-            if (!idx) Serial.println(F("nessun pending"));
+            bool any = false;
+            for (const auto& candidate : g_pending) {
+                if (!authAwaitingApproval(candidate)) continue;
+                authPrintCandidate(candidate);
+                any = true;
+            }
+            if (!any) Serial.println(F("nessun fingerprint in attesa"));
             break;
         }
         case 'C': {
@@ -2533,8 +2968,8 @@ static void serialProcessLine(const char* line) {
             sendSecureOrPlain(MSG_CHAT, BROADCAST_ID, (const uint8_t*)m, strlen(m));
             break;
         }
-        case 'k': kyberEnsureKeypair(); Serial.println(F("[KYBER] PK ready")); break;
-        case 'x': x25519EnsureKeypair(); Serial.println(F("[X25519] PK ready")); break;
+        case 'k': Serial.println(g_kyber_ready ? F("[KYBER] PK ready") : F("[KYBER] unavailable")); break;
+        case 'x': Serial.println(g_x25519_ready ? F("[X25519] PK ready") : F("[X25519] unavailable")); break;
         case '?': serialHelp(); break;
         default:
             Serial.printf("cmd '%c' sconosciuto. usa '?'\n", cmd);
@@ -2653,7 +3088,7 @@ static void mainTask(void*) {
         if (nowMs() < g_plaintextWarnUntil) updateUI("PLAINTEXT!", "msg in chiaro");
         else {
             int pend = 0;
-            for (int i = 0; i < MAX_PEERS; i++) if (peers[i].state == PEER_PENDING_IN) pend++;
+            for (const auto& candidate : g_pending) if (authAwaitingApproval(candidate)) pend++;
             char b[24];
             if (pend) { snprintf(b, sizeof(b), "%d richieste", pend); updateUI("PENDING", b); }
             else { snprintf(b, sizeof(b), "via %s", protoName(g_lastRxProto)); updateUI("READY", b); }
@@ -2701,18 +3136,25 @@ void setup() {
     printWakeReason();
     if (!setupRadio()) updateUI("ERROR", "radio fail");
 
-    xTaskCreatePinnedToCore(radioTask, "radio", 8192, nullptr, 2, &radioTaskHandle, 1);
-    xTaskCreatePinnedToCore(mainTask, "main", 16384, nullptr, 2, nullptr, 1);
-
-    if (!g_kyber_ready) kyberEnsureKeypair();
-    x25519EnsureKeypair();
-
     wifiSetupSync();
-    setupWeb();
     bleSetup();
+    // Hardware RF supplies entropy before long-term and handshake key generation.
+    if (g_wifiReady || g_btReady) {
+        kyberEnsureKeypair();
+        x25519EnsureKeypair();
+        g_authReady = g_kyber_ready && g_x25519_ready && authLoadStore();
+    }
+    if (!g_authReady) Serial.println("[AUTH] identity, trust storage or local key unavailable");
+    for (auto& session : peers) {
+        if (!g_authReady || g_authIdentityCreated || !authPinFor(session.peerID)) session = {};
+    }
+    setupWeb();
 
     lastActivity = nowMs();
     updateUI("READY", policyName(g_policy));
+    // ML-KEM encapsulation alone uses about 7.6 KiB before receive and handshake frames.
+    xTaskCreatePinnedToCore(radioTask, "radio", 16384, nullptr, 2, &radioTaskHandle, 1);
+    xTaskCreatePinnedToCore(mainTask, "main", 16384, nullptr, 2, nullptr, 1);
     Serial.println("[BOOT] pronto. digita '?' per i comandi");
 }
 

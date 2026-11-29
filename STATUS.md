@@ -1,6 +1,6 @@
 # Status
 
-Current status of the Qorlyn firmware, verified on actual hardware.
+Current firmware status, including prior hardware results and checks still pending.
 Last update: 10/10/2026.
 
 ## Test hardware
@@ -21,9 +21,9 @@ Last update: 10/10/2026.
 | WiFi STA discovery | ❌ Disabled |
 | BLE peripheral | ✅ Working |
 | BLE central | ✅ Working |
-| Kyber-512 handshake | ✅ Working |
+| Signed Kyber-512 handshake | ⚠️ Implemented, hardware verification pending |
 | AES-256-GCM encrypted chat | ✅ Working |
-| X25519 pk exchange | ✅ Working |
+| Signed X25519 routing key exchange | ⚠️ Implemented, hardware verification pending |
 | Encrypted SOS | ⚠️ Fixed, needs re-testing |
 | Onion loopback | ⚠️ Fixed, needs re-testing |
 | Onion multi-hop (3+) | ❌ Not tested |
@@ -40,12 +40,23 @@ Last update: 10/10/2026.
 - BLE peripheral advertising
 - BLE central connected to peer
 
-### Kyber-512 handshake via BLE
+### Earlier unsigned Kyber-512 handshake via BLE
 - 7 public key frames transmitted and received correctly
 - 6 ciphertext frames transmitted and received correctly
 - Peer state machine transitions correctly
 - `manual` policy requires explicit approval
 - X25519 public key exchanged in both directions
+
+### Authenticated handshake bench check
+
+Flash the same authenticated-handshake firmware on two Heltec LoRa 32 V3.2 boards. Save the commit and timestamped serial logs from both. Record full public fingerprints and the observed transport for each run.
+
+1. Start with no pins. Try first contact under each acceptance policy, including a receiver with the remote node ID already whitelisted. Verify both peers require explicit fingerprint enrollment and that a mismatched fingerprint cannot create a pin.
+2. Follow the [enrollment procedure](SECURITY.md#peer-identity-and-enrollment). Verify both peers establish an encrypted session and exchange the signed X25519 routing keys. Reboot both devices and re-establish the session with the same identities. Verify the pins persist and observe the expected known-peer approval behavior for the selected policy.
+3. In a bench fixture, replace one test identity while keeping its node ID. Test both handshake roles. Verify the other device refuses the changed key until its operator explicitly removes the pin and enrolls the independently checked replacement fingerprint.
+4. Try a corrupted signed fixture and a peer running the earlier unsigned protocol. Verify that the handshake creates neither a pin nor a session. Record any mixed-version result separately from compatible firmware.
+
+Physical handshake exchange, transport and NVS persistence remain unverified on this build.
 
 ### Encrypted chat
 - Message encrypted with AES-256-GCM
@@ -91,7 +102,8 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 | 3 | WiFi AP + Web UI | ✅ |
 | 4 | BLE peripheral + central | ✅ |
 | 5 | Mutual detection via BLE | ✅ |
-| 6 | Kyber-512 handshake (7 PK frames + 6 CT frames) | ✅ |
+| 6 | Earlier unsigned Kyber-512 handshake (7 PK frames + 6 CT frames) | ✅ |
+| | Signed Kyber-512 handshake and peer enrollment | ⚠️ Hardware test pending |
 | 7 | X25519 PK exchange | ✅ |
 | 8 | End-to-end encrypted chat | ✅ |
 | 9 | Peer list (`p`) | ✅ |
@@ -133,9 +145,12 @@ Connection: 115200 baud, line ending `NL and CR`.
 
 | Command | Effect |
 |---|---|
-| `H <id>` | Kyber handshake to id |
-| `a` / `r` | Accept / reject first pending |
-| `A` | List pending-in |
+| `H <id>` | Start authenticated Kyber handshake |
+| `IDENTITY` | Show this device's signing-key fingerprint |
+| `TRUST <id> <fingerprint>` | Enroll the pending signing key after independent comparison |
+| `UNTRUST <id>` | Remove a persisted peer pin before deliberate re-enrollment |
+| `a` / `r` | Approve a pending request with a matching pin / cancel the first pending exchange |
+| `A` | List pending fingerprints |
 | `C <id> <msg>` | Encrypted chat |
 | `S <id>` | Medical SOS |
 | `B <msg>` | Broadcast | | `O <id> <hops> <msg>` | Onion routing |

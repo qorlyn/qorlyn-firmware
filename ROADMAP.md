@@ -78,5 +78,6 @@ These features require additional hardware or major architectural decisions. ###
 ### Optional features
 - [ ] **Multi-hop ACK** without path disclosure
 - [ ] **Forward secrecy sessions** (periodic re-keying)
-- [ ] **Handshake authentication** (PSK or signature) against MITM
+- [x] **Signed handshake and peer fingerprint enrollment**
+- [ ] **Authenticated handshake** acceptance run on two Heltec boards
 - [ ] **Topological discovery** — optimized routing
