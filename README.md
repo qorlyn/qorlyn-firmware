@@ -70,11 +70,11 @@ Yet censorship remains archaic; we are responding from the future—the very fut
 
 ### Post-quantum cryptography
 
-Kyber-512, the NIST standard designed to withstand future quantum computers. Each session uses ephemeral keys that are destroyed after use. Even if someone records the traffic today, they will be unable to decrypt it tomorrow.
+Kyber-512 establishes a shared secret for direct chat encrypted with AES-256-GCM. The alpha retains session state across warm resets. See [the security policy](SECURITY.md) for the limits of peer authentication and key retention.
 
 ### Onion routing
 
-Each packet passes through three random nodes before reaching its destination. Each hop knows only the preceding and succeeding nodes. No single node sees both the sender and the recipient. Tor model, adapted for radio.
+The firmware layers encryption for a user-supplied route using X25519 per hop. Loopback, multi-hop delivery, and end-to-end acknowledgements are tracked in the [hardware test plan](docs/TEST_PLAN.md).
 
 ### LoRa Transport
 
@@ -158,9 +158,7 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 
 | Channel | Version | Link |
 |---|---|---|
-| **Stable** | v0.1.0-alpha | [Download](https://github.com/qorlyn/qorlyn-firmware/releases/latest) |
-| **Development** | main branch | [Clone the repo](https://github.com/qorlyn/qorlyn-firmware) |
-| **Archive** | All releases | [Releases](https://github.com/qorlyn/qorlyn-firmware/releases) |
+The firmware is an unreleased alpha. [Build from source](CONTRIBUTING.md#development-environment-setup) or check [GitHub Releases](https://github.com/qorlyn/qorlyn-firmware/releases) for published builds.
 
 ### Getting Started
 
@@ -188,15 +186,14 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 - Kyber-512 handshake via BLE
 - X25519 key exchange
 - End-to-end encrypted chat
-- Single-hop onion routing
 - Full Web UI
 - Peer management with policies, whitelists, and blocklists
-- RTC persistence
 
-**Not verified / Not yet working:**
-- Multi-hop onion routing
-- WiFi STA discovery (stack issue)
-- Deep sleep
+**Pending hardware validation or disabled:**
+- Encrypted SOS and onion loopback retests
+- Multi-hop onion delivery and end-to-end ACK
+- Wi-Fi STA discovery (disabled)
+- Deep sleep and RTC recovery
 - Voice (Codec2, in development)
 - GPS, sensors (in development)
 
@@ -205,7 +202,9 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 - PUF, secure boot
 - PCB production
 - Hardware device certifications
-Full details in [`STATUS.md`](STATUS.md) and [`ROADMAP.md`](ROADMAP.md). ---
+See [STATUS.md](STATUS.md), [ROADMAP.md](ROADMAP.md), and the [hardware test plan](docs/TEST_PLAN.md).
+
+---
 
 ## Contributing
 
