@@ -34,6 +34,7 @@
 
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <Arduino.h>
+#include <atomic>
 #include <esp_mac.h>
 #include <esp_sleep.h>
 #include <esp_attr.h>
@@ -172,6 +173,9 @@ enum GMessageType : uint8_t {
     MSG_X25519_PUBKEY    = 0x25
 };
 
+enum class SendMode : uint8_t { Encrypted, EmergencyPlaintext, Broadcast };
+enum class SendResult : uint8_t { Accepted, InvalidTarget, Blocked, NoSession, TooLong, EncryptionFailed, Unavailable };
+
 enum PacketFlags : uint8_t {
     FLAG_ENCRYPTED      = 0x01,
     FLAG_ACK_REQ        = 0x02,
@@ -304,6 +308,19 @@ RTC_DATA_ATTR uint32_t    g_rtc_magic        = 0;
 
 uint32_t myID = 0;
 SemaphoreHandle_t stateMutex = nullptr;
+
+class StateLock {
+public:
+    StateLock() : locked(stateMutex && xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) == pdTRUE) {}
+    ~StateLock() { if (locked) xSemaphoreGiveRecursive(stateMutex); }
+    explicit operator bool() const { return locked; }
+
+    StateLock(const StateLock&) = delete;
+    StateLock& operator=(const StateLock&) = delete;
+
+private:
+    bool locked;
+};
 QueueHandle_t     txQueue    = nullptr;
 QueueHandle_t     bleRxQueue = nullptr;
 TaskHandle_t      radioTaskHandle = nullptr;
@@ -326,7 +343,7 @@ volatile uint32_t foreign_packets_count = 0;
 volatile uint32_t crc_error_count       = 0;
 volatile uint8_t  interference_level    = 1;
 
-unsigned long lastActivity = 0;
+std::atomic<unsigned long> lastActivity{0};
 unsigned long g_plaintextWarnUntil = 0;
 
 bool g_loraReady = false;
@@ -657,9 +674,9 @@ static bool encryptGCM_AAD(const uint8_t* key, const GPacket& p,
     int r = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, len,
                                       iv, 12, aad, aadLen,
                                       plaintext, outPayload + ENC_OVERHEAD, 16, tag);
-    memcpy(outPayload + 12, tag, 16);
     mbedtls_gcm_free(&gcm);
     if (r != 0) return false;
+    memcpy(outPayload + 12, tag, 16);
     outLen = len + ENC_OVERHEAD;
     return true;
 }
@@ -877,7 +894,7 @@ static OutgoingMessage* outgoingAlloc() {
 
 static void outgoingFree(OutgoingMessage* o) { if (o) memset(o, 0, sizeof(OutgoingMessage)); }
 
-static void transmitFrame(GPacket& p);
+static bool transmitFrame(GPacket& p);
 static bool enqueueTx(const GPacket& p);
 
 static bool sendFrameOfOutgoing(OutgoingMessage* o, uint8_t idx) {
@@ -890,13 +907,13 @@ static bool sendFrameOfOutgoing(OutgoingMessage* o, uint8_t idx) {
     return true;
 }
 
-static void outgoingStart(GMessageType type, uint32_t target,
+static bool outgoingStart(GMessageType type, uint32_t target,
                           const uint8_t* data, uint16_t len,
                           uint8_t extraFlags, bool needAck = true) {
     OutgoingMessage* o = outgoingAlloc();
-    if (!o) { Serial.println("[TX] outgoing full"); return; }
+    if (!o) { Serial.println("[TX] outgoing full"); return false; }
+    if (len > MAX_MESSAGE_BYTES) { Serial.println("[TX] msg too long"); return false; }
     uint8_t totalFrames = (len == 0) ? 1 : ((len + FRAME_PAYLOAD - 1) / FRAME_PAYLOAD);
-    if (totalFrames > MAX_FRAMES) { Serial.println("[TX] msg too long"); return; }
 
     memset(o, 0, sizeof(OutgoingMessage));
     o->active = true;
@@ -916,6 +933,7 @@ static void outgoingStart(GMessageType type, uint32_t target,
     }
     for (uint8_t i = 0; i < totalFrames; i++) sendFrameOfOutgoing(o, i);
     o->lastSend = nowMs();
+    return true;
 }
 
 static void outgoingHandleAck(uint32_t sender, uint16_t session, uint8_t ackMask) {
@@ -976,7 +994,7 @@ static void rxSlotsSweep() {
 
 static bool protoReady(ProtoType p);
 static ProtoType selectProtoFor(uint32_t target);
-static void sendVia(ProtoType proto, const GPacket& p);
+static bool sendVia(ProtoType proto, const GPacket& p);
 
 // ACK via stesso proto d'ingresso (fix handshake via BLE)
 static void sendAckBitmap(uint32_t target, uint16_t session, uint8_t mask) {
@@ -1092,6 +1110,8 @@ static void wifiSend(const GPacket& p) {
 }
 
 static void wifiDataTick() {
+    StateLock state;
+    if (!state) return;
     if (!g_wifiReady) return;
     int sz = g_udp.parsePacket();
     if (sz < (int)sizeof(GPacket)) return;
@@ -1385,15 +1405,16 @@ static ProtoType selectProtoFor(uint32_t target) {
     return PROTO_LORA;
 }
 
-static void sendVia(ProtoType proto, const GPacket& p) {
+static bool sendVia(ProtoType proto, const GPacket& p) {
     switch (proto) {
-        case PROTO_LORA: enqueueTx(p); break;
-        case PROTO_WIFI: wifiSend(p); break;
-        case PROTO_BT:   bleSend(p); break;
+        case PROTO_LORA: return enqueueTx(p);
+        case PROTO_WIFI: wifiSend(p); return true;
+        case PROTO_BT:   bleSend(p); return true;
     }
+    return false;
 }
 
-static void transmitFrame(GPacket& p) {
+static bool transmitFrame(GPacket& p) {
     // Handshake (PK e CT): broadcast su tutti i proto attivi per affidabilita'.
     // Il dedup sul ricevente scartera' i duplicati.
     if (p.msgType == MSG_KYBER_PUBKEY || p.msgType == MSG_KYBER_CIPHERTEXT) {
@@ -1403,18 +1424,18 @@ static void transmitFrame(GPacket& p) {
             if (!protoReady(pt)) continue;
             GPacket copy = p;
             copy.originProto = (uint8_t)pt;
-            sendVia(pt, copy);
-            sent = true;
+            if (sendVia(pt, copy)) sent = true;
         }
         if (!sent) Serial.println("[TX] handshake: nessun proto ready");
-        return;
+        return sent;
     }
     ProtoType useProto = selectProtoFor(p.targetID);
     p.originProto = (uint8_t)useProto;
     if (!protoReady(useProto)) {
         Serial.printf("[TX] proto %s non ready\n", protoName(useProto));
+        return false;
     }
-    sendVia(useProto, p);
+    return sendVia(useProto, p);
 }
 
 // ============================================================================
@@ -1959,6 +1980,8 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 // 23. RICEZIONE
 // ============================================================================
 static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
+    StateLock state;
+    if (!state) return;
     g_lastRxProto = (uint8_t)src;
 
     if (p.targetID != BROADCAST_ID && p.senderID != myID && isBlocked(p.senderID)) return;
@@ -2007,37 +2030,72 @@ static void handleReceivedPacketFromProto(GPacket& p, ProtoType src) {
 }
 
 // ============================================================================
-// 24. SEND SECURE OR PLAIN
+// 24. USER MESSAGE SEND POLICY
 // ============================================================================
-static void sendSecureOrPlain(GMessageType type, uint32_t target,
-                              const uint8_t* data, uint16_t len) {
-    PeerSession* ps = peerFind(target);
-    bool doEnc = (ps && ps->state == PEER_ESTABLISHED && target != BROADCAST_ID);
+static SendResult sendUserMessage(SendMode mode, GMessageType type, uint32_t target,
+                                  const uint8_t* data, size_t len) {
+    StateLock state;
+    if (!state) return SendResult::Unavailable;
+    lastActivity = nowMs();
 
-    if (doEnc && len + ENC_OVERHEAD <= FRAME_PAYLOAD) {
-        uint8_t flags = FLAG_RELAY_OK | FLAG_ENCRYPTED;
-        if (target != BROADCAST_ID) flags |= FLAG_ACK_REQ;
-        uint16_t sessionID = ++g_sessionCounter;
-        uint32_t seq = ps->tx_seq++;
+    const bool broadcast = mode == SendMode::Broadcast;
+    if (broadcast ? target != BROADCAST_ID : target == 0 || target == BROADCAST_ID || target == myID)
+        return SendResult::InvalidTarget;
+    if (!broadcast && isBlocked(target)) return SendResult::Blocked;
+
+    if (mode == SendMode::Encrypted) {
+        if (len > FRAME_PAYLOAD - ENC_OVERHEAD) return SendResult::TooLong;
+        PeerSession* peer = peerFind(target);
+        if (!peer || peer->state != PEER_ESTABLISHED) return SendResult::NoSession;
+
+        const uint8_t flags = FLAG_RELAY_OK | FLAG_ENCRYPTED | FLAG_ACK_REQ;
+        const uint16_t sessionID = g_sessionCounter + 1;
         GPacket p;
         buildHeader(p, type, target, 1, 0, len + ENC_OVERHEAD, flags,
-                    sessionID, seq, DEFAULT_TTL);
-        uint8_t blob[FRAME_PAYLOAD]; uint16_t blobLen = 0;
-        if (encryptGCM_AAD(ps->shared_secret, p, data, len, blob, blobLen)) {
-            memcpy(p.payload, blob, blobLen); p.payloadLen = blobLen;
-            transmitFrame(p);
-            return;
-        }
+                    sessionID, peer->tx_seq, DEFAULT_TTL);
+        uint16_t encryptedLen = 0;
+        if (!encryptGCM_AAD(peer->shared_secret, p, data, len, p.payload, encryptedLen))
+            return SendResult::EncryptionFailed;
+        p.payloadLen = encryptedLen;
+        if (!transmitFrame(p)) return SendResult::Unavailable;
+        ++g_sessionCounter;
+        ++peer->tx_seq;
+        return SendResult::Accepted;
     }
-    uint8_t flags = FLAG_RELAY_OK;
-    if (target == BROADCAST_ID) {
-        flags |= FLAG_BROADCAST;
-    } else {
-        flags |= FLAG_PLAINTEXT_WARN;
+
+    if (mode != SendMode::EmergencyPlaintext && !broadcast) return SendResult::InvalidTarget;
+    if (len > MAX_MESSAGE_BYTES) return SendResult::TooLong;
+    if (!protoReady(selectProtoFor(target))) return SendResult::Unavailable;
+
+    const uint8_t flags = FLAG_RELAY_OK | (broadcast ? FLAG_BROADCAST : FLAG_PLAINTEXT_WARN);
+    if (!outgoingStart(type, target, data, len, flags)) return SendResult::Unavailable;
+    if (!broadcast) {
         g_plaintextWarnUntil = nowMs() + 3000;
         Serial.printf("[TX] *** PLAINTEXT a %08X ***\n", target);
     }
-    outgoingStart(type, target, data, len, flags);
+    return SendResult::Accepted;
+}
+
+static const char* sendResultText(SendResult result) {
+    switch (result) {
+        case SendResult::Accepted: return "Invio accettato";
+        case SendResult::InvalidTarget: return "Target non valido";
+        case SendResult::Blocked: return "Target bloccato";
+        case SendResult::NoSession: return "Nessuna sessione stabilita. Avvia HANDSHAKE.";
+        case SendResult::TooLong: return "Messaggio troppo lungo per la modalita selezionata";
+        case SendResult::EncryptionFailed: return "Cifratura fallita";
+        case SendResult::Unavailable: return "Trasporto o coda di invio non disponibile";
+    }
+    return "Errore di invio";
+}
+
+static bool parseHex32(const char* s, uint32_t* out) {
+    if (!s) return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    const size_t len = strlen(s);
+    if (len == 0 || len > 8 || strspn(s, "0123456789abcdefABCDEF") != len) return false;
+    *out = strtoul(s, nullptr, 16);
+    return true;
 }
 
 // ============================================================================
@@ -2176,41 +2234,74 @@ static String pageMain() {
     h += "<button class='msg' onclick=\"wl()\">aggiungi</button></div></div>";
 
     h += "<div class='card'><h3>INVIA</h3>";
-    h += "<input type='text' id='t' placeholder='Target ID' value='FFFFFFFF'>";
+    h += "<input type='text' id='t' placeholder='ID destinatario (hex)'>";
     h += "<input type='text' id='hops' placeholder='Onion hops (hex comma sep.)' value=''>";
     h += "<input type='text' id='m' placeholder='Messaggio'>";
     h += "<label><input type='checkbox' id='ack' checked> ACK end-to-end</label>";
     h += "<br><button class='key' onclick=\"s('KEY')\">HANDSHAKE</button>";
-    h += "<button class='msg' onclick=\"s('CHAT')\">CHAT</button>";
-    h += "<button class='sos' onclick=\"s('SOS')\">SOS</button>";
+    h += "<button class='msg' onclick=\"s('CHAT')\">CHAT CIFRATA</button>";
+    h += "<button class='sos' onclick=\"s('SOS')\">SOS CIFRATO</button>";
     h += "<button class='onion' onclick=\"s('ONION')\">ONION</button>";
+    h += "<br><button class='msg' onclick=\"s('BROADCAST_CHAT')\">CHAT BROADCAST</button>";
+    h += "<button class='sos' onclick=\"s('BROADCAST_SOS')\">SOS BROADCAST</button>";
+    h += "<br><button class='danger' onclick=\"s('EMERGENCY_PLAINTEXT_CHAT')\">CHAT IN CHIARO (EMERGENZA)</button>";
+    h += "<button class='danger' onclick=\"s('EMERGENCY_PLAINTEXT_SOS')\">SOS IN CHIARO (EMERGENZA)</button>";
     h += "</div>";
 
     h += "<script>";
     h += "function a(u){fetch(u).then(r=>r.ok?location.reload():r.text().then(t=>alert(t)));}";
     h += "function wl(){var v=document.getElementById('wlid').value;if(v)a('/wl_add?id='+v);}";
     h += "function s(t){";
-    h += "var tg=document.getElementById('t').value,hp=document.getElementById('hops').value,";
+    h += "var tg=document.getElementById('t').value.trim(),hp=document.getElementById('hops').value,";
     h += "msg=document.getElementById('m').value,ack=document.getElementById('ack').checked?'1':'0';";
-    h += "send(0);function send(f){fetch('/send',{method:'POST',";
-    h += "headers:{'Content-Type':'application/x-www-form-urlencoded'},";
-    h += "body:'type='+t+'&target='+tg+'&hops='+hp+'&ack='+ack+'&msg='+encodeURIComponent(msg)+'&force='+f";
-    h += "}).then(r=>{if(r.status===409){if(confirm('Target senza sessione. In chiaro?'))send(1);}";
-    h += "else if(!r.ok)r.text().then(x=>alert(x));});}}";
+    h += "var emergency=t.startsWith('EMERGENCY_PLAINTEXT_');";
+    h += "if(!t.startsWith('BROADCAST_')&&!tg){alert('Inserisci un ID destinatario.');return;}";
+    h += "if(emergency&&!confirm('Inviare in chiaro al destinatario '+tg+'? Chi intercetta il traffico puo leggerlo.'))return;";
+    h += "fetch('/send',{method:'POST',body:new URLSearchParams({type:t,target:tg,";
+    h += "hops:hp,ack:ack,msg:msg,confirm:emergency?'1':'0'})})";
+    h += ".then(r=>{if(!r.ok)return r.text().then(x=>alert(x));})";
+    h += ".catch(()=>alert('Richiesta di invio non riuscita.'));}";
     h += "</script></body></html>";
     return h;
+}
+
+static int sendHttpStatus(SendResult result) {
+    switch (result) {
+        case SendResult::Accepted: return 200;
+        case SendResult::InvalidTarget:
+        case SendResult::Blocked: return 400;
+        case SendResult::NoSession: return 409;
+        case SendResult::TooLong: return 413;
+        case SendResult::EncryptionFailed: return 500;
+        case SendResult::Unavailable: return 503;
+    }
+    return 500;
+}
+
+static bool webStateAvailable(AsyncWebServerRequest* req, const StateLock& state) {
+    if (state) return true;
+    req->send(503, "text/plain", sendResultText(SendResult::Unavailable));
+    return false;
 }
 
 static void setupWeb() {
     server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
-        lastActivity = nowMs();
-        req->send(200, "text/html", pageMain());
+        String page;
+        {
+            StateLock state;
+            if (!webStateAvailable(req, state)) return;
+            lastActivity = nowMs();
+            page = pageMain();
+        }
+        req->send(200, "text/html", page);
     });
     server.on("/approve", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         bool ok = peerAcceptPending(id);
         req->send(ok?200:400, "text/plain", ok?"ok":"no");
     });
@@ -2218,12 +2309,16 @@ static void setupWeb() {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         bool ok = peerRejectPending(id);
         req->send(ok?200:400, "text/plain", ok?"ok":"no");
     });
     server.on("/forget", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         peerForget(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
@@ -2231,12 +2326,16 @@ static void setupWeb() {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         peerForget(id); addBlocklist(id); removeWhitelist(id);
         req->send(200, "text/plain", "ok");
     });
     server.on("/unblock", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         removeBlocklist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
@@ -2245,6 +2344,8 @@ static void setupWeb() {
         if (!req->hasParam("p")) { req->send(400,"text/plain","no p"); return; }
         int v = atoi(req->getParam("p")->value().c_str());
         if (v < 0 || v > 3) { req->send(400,"text/plain","bad"); return; }
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         g_policy = (uint8_t)v;
         req->send(200, "text/plain", "ok");
     });
@@ -2252,6 +2353,8 @@ static void setupWeb() {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
         uint32_t id = strtoul(req->getParam("id")->value().c_str(), nullptr, 16);
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         if (isBlocked(id)) { req->send(400,"text/plain","blocked"); return; }
         addWhitelist(id);
         req->send(200, "text/plain", "ok");
@@ -2259,63 +2362,62 @@ static void setupWeb() {
     server.on("/wl_del", HTTP_GET, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
         if (!req->hasParam("id")) { req->send(400,"text/plain","no id"); return; }
+        StateLock state;
+        if (!webStateAvailable(req, state)) return;
         removeWhitelist(strtoul(req->getParam("id")->value().c_str(), nullptr, 16));
         req->send(200, "text/plain", "ok");
     });
     server.on("/send", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (!webAuth(req)) return;
-        lastActivity = nowMs();
-        if (!req->hasParam("type", true) || !req->hasParam("target", true)) {
-            req->send(400,"text/plain","param"); return;
+        const auto* typeParam = req->getParam("type", true);
+        if (!typeParam) { req->send(400, "text/plain", "Tipo di invio mancante"); return; }
+        const String& type = typeParam->value();
+        const bool broadcast = type == "BROADCAST_CHAT" || type == "BROADCAST_SOS";
+        const bool emergency = type == "EMERGENCY_PLAINTEXT_CHAT" || type == "EMERGENCY_PLAINTEXT_SOS";
+        const bool sos = type == "SOS" || type == "BROADCAST_SOS" || type == "EMERGENCY_PLAINTEXT_SOS";
+        const auto* targetParam = req->getParam("target", true);
+        uint32_t target = BROADCAST_ID;
+        if (!broadcast && (!targetParam || !parseHex32(targetParam->value().c_str(), &target))) {
+            req->send(400, "text/plain", sendResultText(SendResult::InvalidTarget)); return;
         }
-        String type = req->getParam("type", true)->value();
-        String tstr = req->getParam("target", true)->value();
-        String hopsStr = req->hasParam("hops", true) ? req->getParam("hops", true)->value() : "";
-        String msg  = req->hasParam("msg", true) ? req->getParam("msg", true)->value() : "";
-        bool ackReq = req->hasParam("ack", true) && req->getParam("ack", true)->value() == "1";
-        bool force  = req->hasParam("force", true) && req->getParam("force", true)->value() == "1";
 
-        char* endp = nullptr;
-        uint32_t target = strtoul(tstr.c_str(), &endp, 16);
-        if (!endp || *endp != '\0' || tstr.length() == 0) {
-            req->send(400,"text/plain","target"); return;
-        }
-        if (isBlocked(target)) { req->send(400,"text/plain","blocked"); return; }
-
-        if (type == "KEY") {
-            bool ok = initiateHandshake(target);
-            req->send(ok?200:400, "text/plain", ok?"ok":"fail");
-            return;
-        }
-        if (type == "ONION") {
+        const auto* msgParam = req->getParam("msg", true);
+        const String msg = msgParam ? msgParam->value() : "";
+        if (type == "KEY" || type == "ONION") {
+            StateLock state;
+            if (!webStateAvailable(req, state)) return;
+            lastActivity = nowMs();
+            if (isBlocked(target)) { req->send(400, "text/plain", sendResultText(SendResult::Blocked)); return; }
+            if (type == "KEY") {
+                bool ok = initiateHandshake(target);
+                req->send(ok ? 200 : 400, "text/plain", ok ? "ok" : "fail");
+                return;
+            }
+            const auto* hopsParam = req->getParam("hops", true);
+            const auto* ackParam = req->getParam("ack", true);
             uint32_t hops[ONION_MAX_HOPS - 1];
-            uint8_t nHops = parseHops(hopsStr, hops, ONION_MAX_HOPS - 1);
-            if (msg.length() > MAX_MESSAGE_BYTES) { req->send(413,"text/plain","msg long"); return; }
+            uint8_t nHops = hopsParam ? parseHops(hopsParam->value(), hops, ONION_MAX_HOPS - 1) : 0;
+            if (msg.length() > MAX_MESSAGE_BYTES) { req->send(413, "text/plain", "msg long"); return; }
             bool ok = onionSend(MSG_CHAT, target,
                                 (const uint8_t*)msg.c_str(), msg.length(),
-                                hops, nHops, ackReq);
-            req->send(ok?200:400, "text/plain", ok?"ok":"onion fail");
+                                hops, nHops, ackParam && ackParam->value() == "1");
+            req->send(ok ? 200 : 400, "text/plain", ok ? "ok" : "onion fail");
             return;
         }
-        if ((type == "SOS" || type == "CHAT") && target != BROADCAST_ID) {
-            PeerSession* ps = peerFind(target);
-            bool willEncrypt = (ps && ps->state == PEER_ESTABLISHED);
-            if (type == "CHAT" && msg.length() + ENC_OVERHEAD > FRAME_PAYLOAD) willEncrypt = false;
-            if (!willEncrypt && !force) {
-                req->send(409, "text/plain", "PLAINTEXT_FALLBACK"); return;
+        if (!broadcast && !emergency && type != "CHAT" && type != "SOS") {
+            req->send(400, "text/plain", "Tipo di invio non valido"); return;
+        }
+        if (emergency) {
+            const auto* confirmParam = req->getParam("confirm", true);
+            if (!confirmParam || confirmParam->value() != "1") {
+                req->send(400, "text/plain", "Conferma richiesta per inviare in chiaro"); return;
             }
         }
-        if (type == "SOS") {
-            static const uint8_t empty = 0;
-            sendSecureOrPlain(MSG_SOS_MEDIC, target, &empty, 0);
-        }
-        else if (type == "CHAT") {
-            if (msg.length() > MAX_MESSAGE_BYTES) { req->send(413,"text/plain","msg long"); return; }
-            sendSecureOrPlain(MSG_CHAT, target, (const uint8_t*)msg.c_str(), msg.length());
-        } else {
-            req->send(400,"text/plain","tipo"); return;
-        }
-        req->send(200, "text/plain", "ok");
+        const SendMode mode = broadcast ? SendMode::Broadcast
+                                        : emergency ? SendMode::EmergencyPlaintext : SendMode::Encrypted;
+        const SendResult result = sendUserMessage(mode, sos ? MSG_SOS_MEDIC : MSG_CHAT, target,
+                                                  (const uint8_t*)msg.c_str(), sos ? 0 : msg.length());
+        req->send(sendHttpStatus(result), "text/plain", sendResultText(result));
     });
     server.begin();
 }
@@ -2325,14 +2427,25 @@ static void setupWeb() {
 // ============================================================================
 static char   s_cmdBuf[192];
 static size_t s_cmdLen = 0;
+static bool s_cmdTooLong = false;
 
-static bool parseHex32(const char* s, uint32_t* out) {
-    if (!s || !*s) return false;
-    char* endp = nullptr;
-    uint32_t v = strtoul(s, &endp, 16);
-    if (endp == s || *endp != 0) return false;
-    *out = v;
-    return true;
+static void serialSendDirect(SendMode mode, GMessageType type, const char* args, const char* usage) {
+    const size_t idLen = strcspn(args, " \t");
+    char idText[11];  // Optional 0x prefix, eight hexadecimal digits, terminator.
+    if (idLen >= sizeof(idText) || (type == MSG_CHAT && !args[idLen])) {
+        Serial.println(usage);
+        return;
+    }
+    memcpy(idText, args, idLen);
+    idText[idLen] = '\0';
+    uint32_t target;
+    if (!parseHex32(idText, &target)) { Serial.println(usage); return; }
+
+    const char* msg = type == MSG_CHAT ? args + idLen + 1 : args + idLen;
+    if (type == MSG_SOS_MEDIC && msg[strspn(msg, " \t")]) { Serial.println(usage); return; }
+    const size_t len = type == MSG_CHAT ? strlen(msg) : 0;
+    const SendResult result = sendUserMessage(mode, type, target, (const uint8_t*)msg, len);
+    Serial.printf("[TX] %s\n", sendResultText(result));
 }
 
 static void serialHelp() {
@@ -2340,8 +2453,10 @@ static void serialHelp() {
     Serial.println(F("H <id>            handshake verso id"));
     Serial.println(F("a / r             accept / reject primo pending"));
     Serial.println(F("A                 lista pending-in"));
-    Serial.println(F("C <id> <msg>      chat cifrata (o plaintext se no sessione)"));
-    Serial.println(F("S <id>            SOS medico"));
+    Serial.println(F("C <id> <msg>      chat cifrata (sessione stabilita richiesta)"));
+    Serial.println(F("S <id>            SOS medico cifrato"));
+    Serial.println(F("EMERGENCY-PLAINTEXT CHAT <id> <msg>  chat in chiaro"));
+    Serial.println(F("EMERGENCY-PLAINTEXT SOS <id>         SOS medico in chiaro"));
     Serial.println(F("B <msg>           broadcast chat"));
     Serial.println(F("O <id> <h1,h2|-> <msg>  onion"));
     Serial.println(F("M                 toggle policy"));
@@ -2362,6 +2477,25 @@ static void serialHelp() {
 static void serialProcessLine(const char* line) {
     while (*line == ' ' || *line == '\t') line++;
     if (!*line) return;
+    const char emergencyCommand[] = "EMERGENCY-PLAINTEXT";
+    const size_t commandLen = strcspn(line, " \t");
+    if (commandLen == sizeof(emergencyCommand) - 1 && strncmp(line, emergencyCommand, commandLen) == 0) {
+        const char* action = line + commandLen;
+        action += strspn(action, " \t");
+        const size_t actionLen = strcspn(action, " \t");
+        const char* args = action + actionLen;
+        args += strspn(args, " \t");
+        if (actionLen == 4 && strncmp(action, "CHAT", 4) == 0) {
+            serialSendDirect(SendMode::EmergencyPlaintext, MSG_CHAT, args,
+                             "uso: EMERGENCY-PLAINTEXT CHAT <id_hex> <msg>");
+        } else if (actionLen == 3 && strncmp(action, "SOS", 3) == 0) {
+            serialSendDirect(SendMode::EmergencyPlaintext, MSG_SOS_MEDIC, args,
+                             "uso: EMERGENCY-PLAINTEXT SOS <id_hex>");
+        } else {
+            Serial.println(F("uso: EMERGENCY-PLAINTEXT CHAT <id_hex> <msg> oppure SOS <id_hex>"));
+        }
+        return;
+    }
     char cmd = line[0];
     const char* a1 = line + 1;
     while (*a1 == ' ' || *a1 == '\t') a1++;
@@ -2396,26 +2530,20 @@ static void serialProcessLine(const char* line) {
             break;
         }
         case 'C': {
-            char buf[192];
-            strncpy(buf, a1, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
-            char* sp = strchr(buf, ' ');
-            if (!sp) { Serial.println(F("uso: C <id_hex> <msg>")); return; }
-            *sp = 0;
-            uint32_t id;
-            if (!parseHex32(buf, &id)) { Serial.println(F("bad id")); return; }
-            const char* msg = sp + 1;
-            sendSecureOrPlain(MSG_CHAT, id, (const uint8_t*)msg, strlen(msg));
+            if (commandLen != 1) { Serial.println(F("uso: C <id_hex> <msg>")); return; }
+            serialSendDirect(SendMode::Encrypted, MSG_CHAT, a1, "uso: C <id_hex> <msg>");
             break;
         }
         case 'S': {
-            uint32_t id;
-            if (!parseHex32(a1, &id)) { Serial.println(F("uso: S <id_hex>")); return; }
-            static const uint8_t empty = 0;
-            sendSecureOrPlain(MSG_SOS_MEDIC, id, &empty, 0);
+            if (commandLen != 1) { Serial.println(F("uso: S <id_hex>")); return; }
+            serialSendDirect(SendMode::Encrypted, MSG_SOS_MEDIC, a1, "uso: S <id_hex>");
             break;
         }
         case 'B': {
-            sendSecureOrPlain(MSG_CHAT, BROADCAST_ID, (const uint8_t*)a1, strlen(a1));
+            if (commandLen != 1) { Serial.println(F("uso: B <msg>")); return; }
+            const SendResult result = sendUserMessage(SendMode::Broadcast, MSG_CHAT, BROADCAST_ID,
+                                                      (const uint8_t*)a1, strlen(a1));
+            Serial.printf("[TX] %s\n", sendResultText(result));
             break;
         }
         case 'O': {
@@ -2529,8 +2657,11 @@ static void serialProcessLine(const char* line) {
             break;
         }
         case 'h': {
+            if (commandLen != 1 || *a1) { Serial.println(F("uso: h")); return; }
             const char* m = "Hello world";
-            sendSecureOrPlain(MSG_CHAT, BROADCAST_ID, (const uint8_t*)m, strlen(m));
+            const SendResult result = sendUserMessage(SendMode::Broadcast, MSG_CHAT, BROADCAST_ID,
+                                                      (const uint8_t*)m, strlen(m));
+            Serial.printf("[TX] %s\n", sendResultText(result));
             break;
         }
         case 'k': kyberEnsureKeypair(); Serial.println(F("[KYBER] PK ready")); break;
@@ -2546,13 +2677,18 @@ static void serialTick() {
     while (Serial.available()) {
         char c = Serial.read();
         if (c == '\n' || c == '\r') {
-            if (s_cmdLen > 0) {
+            if (s_cmdTooLong) {
+                Serial.println(F("[TX] Riga di comando troppo lunga"));
+            } else if (s_cmdLen > 0) {
                 s_cmdBuf[s_cmdLen] = 0;
                 serialProcessLine(s_cmdBuf);
-                s_cmdLen = 0;
             }
+            s_cmdLen = 0;
+            s_cmdTooLong = false;
         } else if (s_cmdLen < sizeof(s_cmdBuf) - 1) {
             s_cmdBuf[s_cmdLen++] = c;
+        } else {
+            s_cmdTooLong = true;
         }
     }
 }
@@ -2627,36 +2763,39 @@ static void setupOLED() {
 // ============================================================================
 static void mainTask(void*) {
     for (;;) {
-        if (nowMs() - lastActivity > 10UL * 60UL * 1000UL) enterSleep();
+        if (nowMs() - lastActivity.load() > 10UL * 60UL * 1000UL) enterSleep();
 
         // Processa pacchetti BLE ricevuti (dequeued dalle callback NimBLE)
         GPacket bp;
-        while (xQueueReceive(bleRxQueue, &bp, 0) == pdTRUE) {
-            if (xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) == pdTRUE) {
-                handleReceivedPacketFromProto(bp, PROTO_BT);
-                xSemaphoreGiveRecursive(stateMutex);
-            }
-        }
+        while (xQueueReceive(bleRxQueue, &bp, 0) == pdTRUE)
+            handleReceivedPacketFromProto(bp, PROTO_BT);
 
-        if (xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY) == pdTRUE) {
-            outgoingTick();
-            rxSlotsSweep();
-            peersSweep();
-            onionTrackerSweep();
-            heartbeatTick();
-            serialTick();
-            xSemaphoreGiveRecursive(stateMutex);
+        {
+            StateLock state;
+            if (state) {
+                outgoingTick();
+                rxSlotsSweep();
+                peersSweep();
+                onionTrackerSweep();
+                heartbeatTick();
+                serialTick();
+            }
         }
         wifiDataTick();
         // wifiStaTry();  // DISABILITATO: stack overflow
 
-        if (nowMs() < g_plaintextWarnUntil) updateUI("PLAINTEXT!", "msg in chiaro");
-        else {
-            int pend = 0;
-            for (int i = 0; i < MAX_PEERS; i++) if (peers[i].state == PEER_PENDING_IN) pend++;
-            char b[24];
-            if (pend) { snprintf(b, sizeof(b), "%d richieste", pend); updateUI("PENDING", b); }
-            else { snprintf(b, sizeof(b), "via %s", protoName(g_lastRxProto)); updateUI("READY", b); }
+        {
+            StateLock state;
+            if (state) {
+                if (nowMs() < g_plaintextWarnUntil) updateUI("PLAINTEXT!", "msg in chiaro");
+                else {
+                    int pend = 0;
+                    for (int i = 0; i < MAX_PEERS; i++) if (peers[i].state == PEER_PENDING_IN) pend++;
+                    char b[24];
+                    if (pend) { snprintf(b, sizeof(b), "%d richieste", pend); updateUI("PENDING", b); }
+                    else { snprintf(b, sizeof(b), "via %s", protoName(g_lastRxProto)); updateUI("READY", b); }
+                }
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

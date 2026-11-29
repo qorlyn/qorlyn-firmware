@@ -116,10 +116,11 @@ A nearby attacker can send packets on a specific proto to make the device believ
 
 **Severity:** Low. The system has timeouts and fallbacks.
 
-### 5. The message in plaintext transmission is silent
-Plaintext transmission is silent
+### 5. Public broadcasts and emergency plaintext
 
-If a session is not established, or if the payload exceeds 100 bytes, the message is sent in plaintext. The user is notified (via OLED and Web UI), but the message is **sent regardless**. This is by design (broadcasts and emergency messages must go through even without a session), but it is something to keep in mind.
+Direct chat and SOS require an established session and successful encryption. The serial interface and Web UI refuse the send when a session is missing, its payload exceeds the 100-byte encrypted limit, or encryption fails.
+
+The explicit emergency plaintext action sends in the clear. Broadcast chat and SOS are also public. Anyone able to receive the transmission can read its contents.
 
 ### 6. Basic rate limiting
 

@@ -129,6 +129,8 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 
 ## Serial commands
 
+See [Direct chat and SOS regression checks](docs/DIRECT_MESSAGE_TESTS.md) for the two-board fixture and expected results.
+
 Connection: 115200 baud, line ending `NL and CR`.
 
 | Command | Effect |
@@ -136,9 +138,12 @@ Connection: 115200 baud, line ending `NL and CR`.
 | `H <id>` | Kyber handshake to id |
 | `a` / `r` | Accept / reject first pending |
 | `A` | List pending-in |
-| `C <id> <msg>` | Encrypted chat |
-| `S <id>` | Medical SOS |
-| `B <msg>` | Broadcast | | `O <id> <hops> <msg>` | Onion routing |
+| `C <id> <msg>` | Direct encrypted chat, up to 100 bytes of text |
+| `S <id>` | Direct encrypted medical SOS |
+| `EMERGENCY-PLAINTEXT CHAT <id> <msg>` | Explicitly send direct chat in the clear |
+| `EMERGENCY-PLAINTEXT SOS <id>` | Explicitly send direct medical SOS in the clear |
+| `B <msg>` | Public broadcast chat |
+| `O <id> <hops> <msg>` | Onion routing |
 | `M` | Toggle policy |
 | `p` / `P` | Peer List / Policy |
 | `W` | State of transport |
