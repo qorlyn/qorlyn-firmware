@@ -18,7 +18,7 @@ Last update: 10/10/2026.
 | SX1262 LoRa radio | ✅ Working |
 | SSD1306 OLED | ✅ Working |
 | WiFi AP + Web UI | ✅ Working |
-| WiFi STA discovery | ❌ Disabled |
+| WiFi STA discovery | ⚠️ Asynchronous scan implemented, hardware verification pending |
 | BLE peripheral | ✅ Working |
 | BLE central | ✅ Working |
 | Kyber-512 handshake | ✅ Working |
@@ -36,7 +36,7 @@ Last update: 10/10/2026.
 - Kyber-512 keypair generated
 - X25519 keypair generated
 - WiFi AP active with SSID `QORLYN-XXXXXXXX`
-- Web UI accessible at `http://192.168.4.1`
+- Web UI accessible at the node's AP address. Current builds report the address at boot and via `W`.
 - BLE peripheral advertising
 - BLE central connected to peer
 
@@ -61,17 +61,13 @@ Last update: 10/10/2026.
 - Block peer (`X`)
 - Full reset (`Z`)
 
-## What does not work or is disabled
+## What needs hardware verification
 
 ### WiFi STA discovery
-`wifiStaTry()` has a `return;` statement at the beginning.
-Reason: `WiFi.scanNetworks()` caused a stack overflow in `loopTask`.
-The 16 KB `mainTask` fix should allow re-enabling it, but this has not been tested.
+The main task starts a bounded passive scan on channel 1 and continues its normal work while scanning and associating. On expiry it cleans up the STA attempt and retries later. AP and BLE stay enabled in the firmware. Hardware verification of AP responsiveness, association and recovery is pending.
 
 ### BLE + WiFi coexistence
-Known ESP32 hardware issue: BLE central and WiFi STA share the 2.4 GHz radio.
-When BLE is continuously active, the WiFi STA connection drops.
-Unresolved. Possible approaches: time-slicing, dynamic priority, or mutual disabling.
+BLE central and WiFi STA share the ESP32-S3's 2.4 GHz radio. Previous bench tests observed STA disconnects during BLE activity. Check concurrent operation and recovery on the current build using the procedure below.
 
 ### Multi-hop onion routing
 Never tested. Requires 3+ boards with pre-established Kyber sessions between all pairs along the path.
@@ -97,7 +93,7 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 | 9 | Peer list (`p`) | ✅ |
 | 10 | Encrypted SOS | ⚠️ Fixed, needs re-testing |
 | 11 | Onion loopback | ⚠️ Fixed, needs re-testing |
-| 12 | WiFi STA discovery | ❌ Disabled |
+| 12 | WiFi STA discovery with AP, BLE and LoRa active | ⚠️ Hardware test pending |
 | 13 | Multi-hop onion | ❌ Untested |
 | 14 | Deep sleep | ❌ Untested |
 
@@ -105,8 +101,8 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 
 | # | Issue | Severity | Proposed fix |
 |---|---|---|---|
-| 1 | BLE central kills WiFi STA | High | Time-slicing or mutual disabling |
-| 2 | `WiFi.scanNetworks()` blocks the stack | Medium | Asynchronous scan |
+| 1 | STA disconnects observed during BLE activity on earlier builds | High | Verify coexistence and reconnect behavior on the current build |
+| 2 | Synchronous WiFi scan previously overflowed the task stack | Medium | Measure stack high-water marks with asynchronous discovery |
 | 3 | `lastSeenProto` can be stale | Low | Periodic reset (already implemented, untested) |
 | 4 | Fragile BLE election | Low | More robust logic with tie-breaker |
 | 5 | Brownout with PC USB | Medium | External charger |
@@ -127,6 +123,13 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 | 10 | Onion self-loop | Skip check for `path[i]==myID` |
 | 11 | SOS not on OLED | Warning on serial only |
 
+## WiFi STA coexistence bench check
+
+1. Flash the same commit on two Heltec LoRa 32 V3.2 boards, attach the 868 MHz antennas, and record both serial consoles at 115200 baud. Label the higher-ID board A and the lower-ID board B. On each, use `W` to record the AP address and transport state. Connect a browser to A's AP and repeatedly load the Web UI during scanning, association and recovery. Record any stalled requests or disconnects and their duration.
+2. Leave BLE scanning enabled. Capture BLE connection logs and the selected WiFi peer, RSSI, channel, and STA address. Expect A to associate with a lower-ID peer on channel 1. With more than one eligible peer, compare the selected RSSI with the other candidates. Record at least one actual BLE receive and one LoRa receive during the run from the transport shown in the receiver logs. A BLE connection or a `LoRa:1` readiness flag alone does not establish packet delivery. When testing WiFi payload delivery, capture an actual `[RX] WiFi` line separately from association.
+3. Remove B's AP during an established STA session, then restore it. Record the loss, backoff, new scan and reassociation on A while keeping the browser connected to A. To keep an independent BLE link active through the outage, use a third board with an ID above A, or disable only B's AP in a bench build. Check that AP access and LoRa traffic recover or continue throughout the exercise.
+4. Use `W` and the STA association log to capture the main task stack high-water mark in bytes. In a bench build, log `uxTaskGetStackHighWaterMark(nullptr)` from `radioTask` and `bleCentralScanTask` at a low rate. Sample before discovery and during scanning, association, BLE traffic, web requests and reconnects. Record the lowest free-stack value for each task. Attach timestamped serial logs, observed AP and STA addresses, Web UI timing, board revisions and the firmware commit. Hardware results remain pending.
+
 ## Serial commands
 
 Connection: 115200 baud, line ending `NL and CR`.
@@ -141,7 +144,7 @@ Connection: 115200 baud, line ending `NL and CR`.
 | `B <msg>` | Broadcast | | `O <id> <hops> <msg>` | Onion routing |
 | `M` | Toggle policy |
 | `p` / `P` | Peer List / Policy |
-| `W` | State of transport |
+| `W` | Transport state, AP Web UI address and main stack high-water mark |
 | `i` | Interference info |
 | `F <id>` | Forget peer |
 | `X <id>` | Block peers |

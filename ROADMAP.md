@@ -9,19 +9,15 @@ Items are listed by priority. ## Short term (immediate)
 - [ ] Regression test on **encrypted chat**
 - [ ] Verify that peer state remains `ESTABLISHED` during operations
 
-### Re-enabling features
-- [ ] Re-enable `wifiStaTry()` and verify that the 16 KB `mainTask` supports it
-- [ ] Test end-to-end WiFi STA discovery
-- [ ] Verify no crashes occur when both BLE and WiFi are active
+### Wi-Fi STA hardware validation
+- [x] Restore STA discovery with a bounded asynchronous scan
+- [ ] Verify STA association, UDP traffic and reconnection on two Heltec boards
+- [ ] Measure stack high-water marks and confirm BLE, LoRa and the Web UI stay responsive
 
 ## Medium term
 
 ### Radio coexistence
-- [ ] Resolve BLE + WiFi coexistence:
-- time-slicing: alternate WiFi and BLE every N ms
-- dynamic priority based on target peer
-- automatic fallback to other protocol
-- [ ] Replace blocking `WiFi.scanNetworks()` with asynchronous scan
+- [ ] Measure behavior under sustained BLE and Wi-Fi traffic after the STA bench checks
 
 ### Peer robustness
 - [ ] Improve `lastSeenProto` logic with hysteresis

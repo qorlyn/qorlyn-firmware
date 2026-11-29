@@ -169,6 +169,8 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 3. **Follow the [first boot guide](https://qorlyn.org/docs/first-boot)**
 4. **Join the [Discord](https://qorlyn.org/discord)** for support
 
+For the local Web UI, connect to the node's `QORLYN-XXXXXXXX` access point and open the AP URL printed at boot or shown by the serial `W` command. The AP subnet is derived from the node ID.
+
 ### Project Files
 
 - [`CHANGELOG.md`](CHANGELOG.md) — Version history

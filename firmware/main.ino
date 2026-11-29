@@ -34,9 +34,11 @@
 
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <Arduino.h>
+#include <atomic>
 #include <esp_mac.h>
 #include <esp_sleep.h>
 #include <esp_attr.h>
+#include <esp_wifi.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecp.h"
@@ -107,7 +109,6 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define RX_SESSION_TIMEOUT   120000UL
 #define HEARTBEAT_INTERVAL_MS 30000UL
 #define LASTSEEN_RESET_MS    60000UL
-#define STA_RETRY_INTERVAL_MS 60000UL
 
 #define KYBER_PK_SIZE        800
 #define KYBER_SK_SIZE        1632
@@ -133,7 +134,15 @@ SX1262 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, spi, spiSetti
 #define WEB_USER             "admin"
 #define WEB_PASS             "gmesh2026"
 #define UDP_DATA_PORT        4200
-#define WIFI_STA_TIMEOUT_MS  8000
+static constexpr uint8_t WIFI_MESH_CHANNEL = 1;
+static constexpr uint32_t WIFI_STA_START_DELAY_MS = 3000;
+static constexpr uint32_t WIFI_STA_PASSIVE_DWELL_MS = 220;
+static constexpr uint32_t WIFI_STA_SCAN_TIMEOUT_MS = 2000;
+static constexpr uint32_t WIFI_STA_CONNECT_TIMEOUT_MS = 8000;
+static constexpr uint32_t WIFI_STA_RETRY_MS = 60000;
+static constexpr uint32_t WIFI_STA_LINK_LOSS_MS = 15000;
+static constexpr uint32_t WIFI_STA_AP_CLIENT_DEFER_MS = 10000;
+static constexpr uint16_t WIFI_STA_SCAN_RECORD_LIMIT = 64;
 
 // BLE
 #define BLE_DEVICE_PREFIX    "QORLYN"
@@ -308,7 +317,6 @@ QueueHandle_t     txQueue    = nullptr;
 QueueHandle_t     bleRxQueue = nullptr;
 TaskHandle_t      radioTaskHandle = nullptr;
 TaskHandle_t      bleTaskHandle   = nullptr;
-TaskHandle_t      wifiTaskHandle  = nullptr;
 
 Adafruit_SSD1306  oled(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
 AsyncWebServer    server(80);
@@ -330,7 +338,8 @@ unsigned long lastActivity = 0;
 unsigned long g_plaintextWarnUntil = 0;
 
 bool g_loraReady = false;
-bool g_wifiReady = false;
+std::atomic<bool> g_wifiReady{false};
+static std::atomic<bool> g_wifiStaRouteReady{false};
 bool g_btReady   = false;
 volatile bool g_bleCentralConnected = false;
 volatile bool g_bleScanEnabled = true;
@@ -1070,6 +1079,23 @@ static void radioTask(void*) {
 // ============================================================================
 // 15. TRASPORTO WiFi (STA + AP + discovery)
 // ============================================================================
+enum class WifiStaState : uint8_t { Waiting, Scanning, Connecting, Connected };
+enum class WifiScanResult : uint8_t { Idle, Pending, Complete, Failed };
+
+static const IPAddress WIFI_AP_MASK(255, 255, 255, 0);
+static WifiStaState g_wifiStaState = WifiStaState::Waiting;
+static std::atomic<WifiScanResult> g_wifiStaScanResult{WifiScanResult::Idle};
+static std::atomic<bool> g_wifiStaEnabled{false};
+static uint32_t g_wifiStaSince = 0;
+static uint32_t g_wifiStaWaitMs = 0;
+static uint32_t g_wifiStaPeer = 0;
+static uint32_t g_wifiStaFailedPeer = 0;
+static bool g_wifiStaDeferredForClients = false;
+
+static IPAddress wifiApAddress(uint32_t id) {
+    return IPAddress(10, (id >> 8) & 0xff, id & 0xff, 1);
+}
+
 static IPAddress wifiBroadcastFor(IPAddress ip, IPAddress mask) {
     return IPAddress(ip[0] | ~mask[0], ip[1] | ~mask[1],
                      ip[2] | ~mask[2], ip[3] | ~mask[3]);
@@ -1077,14 +1103,14 @@ static IPAddress wifiBroadcastFor(IPAddress ip, IPAddress mask) {
 
 static void wifiSend(const GPacket& p) {
     if (!g_wifiReady) return;
-    if (WiFi.status() == WL_CONNECTED) {
+    if (g_wifiStaRouteReady.load() && WiFi.status() == WL_CONNECTED) {
         IPAddress b = wifiBroadcastFor(WiFi.localIP(), WiFi.subnetMask());
         g_udp.beginPacket(b, UDP_DATA_PORT);
         g_udp.write((const uint8_t*)&p, sizeof(GPacket));
         g_udp.endPacket();
     }
     if (WiFi.getMode() & WIFI_MODE_AP) {
-        IPAddress b = wifiBroadcastFor(WiFi.softAPIP(), IPAddress(255,255,255,0));
+        IPAddress b = wifiBroadcastFor(WiFi.softAPIP(), WIFI_AP_MASK);
         g_udp.beginPacket(b, UDP_DATA_PORT);
         g_udp.write((const uint8_t*)&p, sizeof(GPacket));
         g_udp.endPacket();
@@ -1103,65 +1129,191 @@ static void wifiDataTick() {
     }
 }
 
-static void wifiSetupSync() {
+// The event task only publishes the result. The main task owns the scan and its result list.
+static void wifiStaScanDone(arduino_event_id_t, arduino_event_info_t info) {
+    WifiScanResult expected = WifiScanResult::Pending;
+    const WifiScanResult result = info.wifi_scan_done.status == 0 ? WifiScanResult::Complete : WifiScanResult::Failed;
+    g_wifiStaScanResult.compare_exchange_strong(expected, result);
+}
+
+static void wifiSetup() {
     WiFi.persistent(false);
+    WiFi.onEvent(wifiStaScanDone, ARDUINO_EVENT_WIFI_SCAN_DONE);
+    const IPAddress apAddress = wifiApAddress(myID);
+    char ssid[sizeof(WIFI_SSID_PREFIX) + 8];
+    snprintf(ssid, sizeof(ssid), "%s%08X", WIFI_SSID_PREFIX, (unsigned)myID);
+    if (!WiFi.mode(WIFI_AP_STA) || !WiFi.softAPConfig(apAddress, apAddress, WIFI_AP_MASK) ||
+        !WiFi.softAP(ssid, WIFI_PASSWORD, WIFI_MESH_CHANNEL)) {
+        Serial.println("[WiFi] AP setup failed");
+        return;
+    }
     WiFi.setSleep(false);
-    WiFi.mode(WIFI_AP);
-    delay(200);
-
-    char mySSID[24];
-    sprintf(mySSID, "%s%08X", WIFI_SSID_PREFIX, myID);
-    WiFi.softAP(mySSID, WIFI_PASSWORD);
-    delay(500);
-
-    Serial.printf("[WiFi] AP %s -> %s\n", mySSID, WiFi.softAPIP().toString().c_str());
-
-    g_udp.begin(UDP_DATA_PORT);
-    g_wifiReady = true;
+    WiFi.setAutoReconnect(false);
+    Serial.printf("[WiFi] AP %s channel=%u Web UI http://%s\n", ssid, (unsigned)WIFI_MESH_CHANNEL,
+                  WiFi.softAPIP().toString().c_str());
+    if (!g_udp.begin(UDP_DATA_PORT)) {
+        Serial.printf("[WiFi] UDP data port %d unavailable\n", UDP_DATA_PORT);
+        return;
+    }
+    g_wifiReady.store(true);
     Serial.printf("[WiFi] UDP data port %d ready\n", UDP_DATA_PORT);
 }
 
-// Retry periodico STA (ogni 60s) — non blocca
-static unsigned long g_lastStaTry = 0;
-static void wifiStaTry() {
-    return; //disabilitato per ora: causava stack overflow nel loopTask
-    if (!g_wifiReady) return;
-    if (WiFi.status() == WL_CONNECTED) return;
-    if (nowMs() - g_lastStaTry < STA_RETRY_INTERVAL_MS) return;
-    g_lastStaTry = nowMs();
+static void wifiStaSchedule(uint32_t now, uint32_t delayMs) {
+    g_wifiStaState = WifiStaState::Waiting;
+    g_wifiStaSince = now;
+    g_wifiStaWaitMs = delayMs;
+    g_wifiStaDeferredForClients = false;
+    g_wifiStaRouteReady.store(false);
+}
 
-    char mySSID[24];
-    sprintf(mySSID, "%s%08X", WIFI_SSID_PREFIX, myID);
+static void wifiStaStart() {
+    wifiStaSchedule(nowMs(), WIFI_STA_START_DELAY_MS);
+    g_wifiStaEnabled.store(g_wifiReady.load());
+}
 
-    Serial.println("[WiFi] STA retry scan...");
-    int n = WiFi.scanNetworks();
-    if (n <= 0) { Serial.println("[WiFi] scan fail"); return; }
+static uint32_t wifiStaPeerID(const wifi_ap_record_t& record) {
+    const char* ssid = reinterpret_cast<const char*>(record.ssid);
+    constexpr size_t prefixLen = sizeof(WIFI_SSID_PREFIX) - 1;
+    if (record.primary != WIFI_MESH_CHANNEL ||
+        (record.authmode != WIFI_AUTH_WPA2_PSK && record.authmode != WIFI_AUTH_WPA_WPA2_PSK &&
+         record.authmode != WIFI_AUTH_WPA2_WPA3_PSK && record.authmode != WIFI_AUTH_WPA3_PSK) ||
+        strncmp(ssid, WIFI_SSID_PREFIX, prefixLen) != 0 ||
+        strnlen(ssid, sizeof(record.ssid)) != prefixLen + 8 ||
+        strspn(ssid + prefixLen, "0123456789abcdefABCDEF") != 8) return 0;
 
-    String bestSSID;
-    int bestRSSI = -1000;
-    for (int i = 0; i < n; i++) {
-        String ssid = WiFi.SSID(i);
-        if (ssid.startsWith(WIFI_SSID_PREFIX) && ssid != mySSID) {
-            if (WiFi.RSSI(i) > bestRSSI) {
-                bestRSSI = WiFi.RSSI(i);
-                bestSSID = ssid;
-            }
+    const uint32_t peer = strtoul(ssid + prefixLen, nullptr, 16);
+    // Direct links toward lower IDs form a forest. Equal subnet suffixes are ambiguous.
+    if (peer == 0 || peer >= myID || (peer & 0xffff) == (myID & 0xffff)) return 0;
+    return peer;
+}
+
+static uint32_t wifiStaSelect(wifi_ap_record_t& best) {
+    uint16_t count = 0;
+    if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) return 0;
+    uint32_t bestPeer = 0;
+    const uint16_t limit = min(count, WIFI_STA_SCAN_RECORD_LIMIT);
+    for (uint16_t i = 0; i < limit; i++) {
+        wifi_ap_record_t record;
+        if (esp_wifi_scan_get_ap_record(&record) != ESP_OK) break;
+        const uint32_t peer = wifiStaPeerID(record);
+        if (!peer) continue;
+        const bool fresh = peer != g_wifiStaFailedPeer;
+        const bool bestFresh = bestPeer != g_wifiStaFailedPeer;
+        if (!bestPeer || (fresh != bestFresh ? fresh :
+            record.rssi > best.rssi || (record.rssi == best.rssi && peer < bestPeer))) {
+            best = record;
+            bestPeer = peer;
         }
     }
-    WiFi.scanDelete();
+    return bestPeer;
+}
 
-    if (bestSSID.length() == 0) {
-        Serial.println("[WiFi] nessuna QORLYN trovata");
-        return;
-    }
+static bool wifiStaOverlapsAP() {
+    const uint32_t sharedMask = (uint32_t)WiFi.subnetMask() & (uint32_t)WIFI_AP_MASK;
+    return ((uint32_t)WiFi.localIP() & sharedMask) == ((uint32_t)WiFi.softAPIP() & sharedMask);
+}
 
-    Serial.printf("[WiFi] STA retry join %s (rssi=%d)\n", bestSSID.c_str(), bestRSSI);
-    if (WiFi.getMode() != WIFI_AP_STA) {
-        WiFi.mode(WIFI_AP_STA);
-        delay(200);
+static const char* wifiStaStateName() {
+    if (!g_wifiStaEnabled.load()) return "off";
+    switch (g_wifiStaState) {
+        case WifiStaState::Waiting: return "waiting";
+        case WifiStaState::Scanning: return "scanning";
+        case WifiStaState::Connecting: return "connecting";
+        case WifiStaState::Connected: return "connected";
     }
-    WiFi.begin(bestSSID.c_str(), WIFI_PASSWORD);
-    // Non blocca: la connessione avverrà in background
+    return "unknown";
+}
+
+static void wifiStaTick() {
+    if (!g_wifiStaEnabled.load()) return;
+    const uint32_t now = nowMs();
+    const uint32_t elapsed = now - g_wifiStaSince;
+    switch (g_wifiStaState) {
+        case WifiStaState::Waiting: {
+            if (elapsed < g_wifiStaWaitMs) return;
+            if (!g_wifiStaDeferredForClients && WiFi.softAPgetStationNum()) {
+                g_wifiStaDeferredForClients = true;
+                g_wifiStaSince = now;
+                g_wifiStaWaitMs = WIFI_STA_AP_CLIENT_DEFER_MS;
+                return;
+            }
+            if (WiFi.STA.connected()) {
+                WiFi.disconnectAsync(false, false);
+                wifiStaSchedule(now, WIFI_STA_LINK_LOSS_MS);
+                return;
+            }
+            wifi_scan_config_t config = {};
+            config.channel = WIFI_MESH_CHANNEL;
+            config.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+            config.scan_time.passive = WIFI_STA_PASSIVE_DWELL_MS;
+            g_wifiStaScanResult.store(WifiScanResult::Pending);
+            const esp_err_t result = esp_wifi_scan_start(&config, false);
+            if (result != ESP_OK) {
+                g_wifiStaScanResult.store(WifiScanResult::Idle);
+                Serial.printf("[WiFi] STA scan start failed (%d)\n", (int)result);
+                wifiStaSchedule(now, WIFI_STA_RETRY_MS);
+                return;
+            }
+            g_wifiStaState = WifiStaState::Scanning;
+            g_wifiStaSince = now;
+            return;
+        }
+        case WifiStaState::Scanning: {
+            const WifiScanResult result = g_wifiStaScanResult.load();
+            if (result == WifiScanResult::Pending && elapsed < WIFI_STA_SCAN_TIMEOUT_MS) return;
+            if (result == WifiScanResult::Pending) esp_wifi_scan_stop();
+            g_wifiStaScanResult.store(WifiScanResult::Idle);
+            wifi_ap_record_t best = {};
+            const uint32_t peer = result == WifiScanResult::Complete ? wifiStaSelect(best) : 0;
+            esp_wifi_clear_ap_list();
+            if (result != WifiScanResult::Complete) {
+                Serial.println(result == WifiScanResult::Pending ? "[WiFi] STA scan timeout" : "[WiFi] STA scan failed");
+            } else if (peer && !WiFi.STA.connected()) {
+                const char* ssid = reinterpret_cast<const char*>(best.ssid);
+                if (WiFi.STA.connect(ssid, WIFI_PASSWORD, WIFI_MESH_CHANNEL, best.bssid)) {
+                    g_wifiStaPeer = peer;
+                    g_wifiStaState = WifiStaState::Connecting;
+                    g_wifiStaSince = now;
+                    Serial.printf("[WiFi] STA connecting to %s (RSSI %d)\n", ssid, (int)best.rssi);
+                    return;
+                }
+                g_wifiStaFailedPeer = peer;
+                Serial.printf("[WiFi] STA connect start failed for %08X\n", (unsigned)peer);
+            }
+            wifiStaSchedule(now, WIFI_STA_RETRY_MS);
+            return;
+        }
+        case WifiStaState::Connecting:
+            if (WiFi.status() == WL_CONNECTED) {
+                if (wifiStaOverlapsAP()) {
+                    Serial.printf("[WiFi] STA subnet overlaps AP for peer %08X\n", (unsigned)g_wifiStaPeer);
+                } else {
+                    g_wifiStaState = WifiStaState::Connected;
+                    g_wifiStaFailedPeer = 0;
+                    g_wifiStaRouteReady.store(true);
+                    Serial.printf("[WiFi] STA connected to %08X, IP %s, main stack low-water %u bytes\n",
+                                  (unsigned)g_wifiStaPeer, WiFi.localIP().toString().c_str(),
+                                  (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+                    return;
+                }
+            } else if (elapsed < WIFI_STA_CONNECT_TIMEOUT_MS) {
+                return;
+            } else {
+                Serial.printf("[WiFi] STA association/DHCP timeout for %08X\n", (unsigned)g_wifiStaPeer);
+            }
+            g_wifiStaFailedPeer = g_wifiStaPeer;
+            WiFi.disconnectAsync(false, false);
+            wifiStaSchedule(now, WIFI_STA_RETRY_MS);
+            return;
+        case WifiStaState::Connected:
+            if (WiFi.status() != WL_CONNECTED) {
+                Serial.printf("[WiFi] STA link lost to %08X\n", (unsigned)g_wifiStaPeer);
+                WiFi.disconnectAsync(false, false);
+                wifiStaSchedule(now, WIFI_STA_LINK_LOSS_MS);
+            }
+            return;
+    }
 }
 
 // ============================================================================
@@ -2105,7 +2257,7 @@ static String pageMain() {
     char idbuf[16]; sprintf(idbuf, "%08X", myID);
     h += "<h2>Qorlyn</h2><div class='mono'>ID: "; h += idbuf; h += "</div>";
     h += "<div class='hint'>LoRa:"; h += g_loraReady ? "ON" : "off";
-    h += " | WiFi:"; h += g_wifiReady ? (WiFi.status()==WL_CONNECTED ? "STA+AP" : "AP") : "off";
+    h += " | WiFi:"; h += g_wifiReady.load() ? (g_wifiStaRouteReady.load() ? "STA+AP" : "AP") : "off";
     h += " | BLE:";  h += (g_btReady && g_bleCentralConnected) ? "conn" : (g_btReady ? "adv" : "off");
     h += " | Policy: "; h += policyName(g_policy); h += "</div>";
 
@@ -2513,12 +2665,13 @@ static void serialProcessLine(const char* line) {
         }
         case 'W': {
             Serial.printf("LoRa:%d WiFi:%d BT:%d bleConn:%d centrals:%d/%d scan:%d\n",
-                          g_loraReady, g_wifiReady, g_btReady, g_bleCentralConnected,
+                          g_loraReady, g_wifiReady.load(), g_btReady, g_bleCentralConnected,
                           g_bleCentrals[0].active + g_bleCentrals[1].active,
                           BLE_MAX_CENTRALS, g_bleScanEnabled);
-            Serial.printf("WiFi STA:%s AP:%s\n",
-                          WiFi.status()==WL_CONNECTED ? WiFi.localIP().toString().c_str() : "no",
-                          (WiFi.getMode() & WIFI_MODE_AP) ? WiFi.softAPIP().toString().c_str() : "no");
+            Serial.printf("WiFi STA:%s IP:%s AP clients:%u main stack low-water:%u bytes\n", wifiStaStateName(),
+                          g_wifiStaRouteReady.load() ? WiFi.localIP().toString().c_str() : "no",
+                          (unsigned)WiFi.softAPgetStationNum(), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+            if (g_wifiReady.load()) Serial.printf("Web UI http://%s\n", WiFi.softAPIP().toString().c_str());
             break;
         }
         case 'i': {
@@ -2648,7 +2801,7 @@ static void mainTask(void*) {
             xSemaphoreGiveRecursive(stateMutex);
         }
         wifiDataTick();
-        // wifiStaTry();  // DISABILITATO: stack overflow
+        wifiStaTick();
 
         if (nowMs() < g_plaintextWarnUntil) updateUI("PLAINTEXT!", "msg in chiaro");
         else {
@@ -2707,9 +2860,10 @@ void setup() {
     if (!g_kyber_ready) kyberEnsureKeypair();
     x25519EnsureKeypair();
 
-    wifiSetupSync();
+    wifiSetup();
     setupWeb();
     bleSetup();
+    wifiStaStart();
 
     lastActivity = nowMs();
     updateUI("READY", policyName(g_policy));
