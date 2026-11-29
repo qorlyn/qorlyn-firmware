@@ -125,7 +125,15 @@ All tests were short (minutes). No continuous 24-hour test has been performed.
 | 8 | nimble_host stack overflow | `bleRxQueue` + mainTask queue |
 | 9 | Plaintext SOS | Pass `&empty` instead of `nullptr` |
 | 10 | Onion self-loop | Skip check for `path[i]==myID` |
-| 11 | SOS not on OLED | Warning on serial only |
+| 11 | Routine redraws could hide a received SOS | Priority OLED alert with a 10-second hold |
+
+## OLED SOS bench check
+
+Use two boards with an established session. Start a continuous recording of the receiver OLED and note the send time in both serial logs. Send `S <receiver_id>` from the sender. Expect `SOS` and `SOS MEDICO` as soon as the receiver handles the alert, followed by at least 10 seconds of visibility even while other traffic arrives.
+
+During the hold, send ordinary chat and keep recording through the return to `READY` or `PENDING`. Send a second SOS before the first hold ends and verify the 10 seconds start again from the latest alert. Repeat with a terminal onion SOS addressed to the receiver using a bench build that calls the onion send helper with `MSG_SOS_MEDIC`. The standard onion chat action sends chat. Expect `SOS (onion)` with the same priority, duration and return to normal status.
+
+Record the firmware commit, board revisions, receive transport, alert and restoration times, and the video and serial logs. Physical OLED confirmation is pending.
 
 ## Serial commands
 

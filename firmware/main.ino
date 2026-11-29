@@ -311,6 +311,26 @@ TaskHandle_t      bleTaskHandle   = nullptr;
 TaskHandle_t      wifiTaskHandle  = nullptr;
 
 Adafruit_SSD1306  oled(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
+static StaticSemaphore_t g_displayMutexStorage;
+static SemaphoreHandle_t g_displayMutex = nullptr;
+static constexpr uint32_t SOS_ALERT_HOLD_MS = 10000;
+static bool g_sosAlertActive = false;
+static uint32_t g_sosAlertStartedAt = 0;
+static bool g_displayShuttingDown = false;
+
+class DisplayLock {
+public:
+    DisplayLock() : locked(g_displayMutex && xSemaphoreTake(g_displayMutex, portMAX_DELAY) == pdTRUE) {}
+    ~DisplayLock() { if (locked) xSemaphoreGive(g_displayMutex); }
+    explicit operator bool() const { return locked; }
+
+    DisplayLock(const DisplayLock&) = delete;
+    DisplayLock& operator=(const DisplayLock&) = delete;
+
+private:
+    bool locked;
+};
+
 AsyncWebServer    server(80);
 WiFiUDP           g_udp;
 
@@ -414,20 +434,8 @@ static uint32_t generateDeviceID() {
     return id;
 }
 
-static void updateUI(const char* status, const char* info, float rssi = 0, float snr = 0) {
-    static unsigned long lastDraw = 0;
-    static char lastStatus[24] = {0};
-    static char lastInfo[24] = {0};
-    unsigned long t = nowMs();
-    bool changed = (strcmp(status, lastStatus) != 0) || (strcmp(info, lastInfo) != 0);
-    if (!changed && (t - lastDraw < 1000)) return;
-    if (t - lastDraw < 200) return;
-    lastDraw = t;
-    strncpy(lastStatus, status, sizeof(lastStatus) - 1);
-    strncpy(lastInfo, info, sizeof(lastInfo) - 1);
-    lastStatus[sizeof(lastStatus)-1] = '\0';
-    lastInfo[sizeof(lastInfo)-1] = '\0';
-
+// OLED drawing and alert state are protected by the display mutex.
+static void drawUI(const char* status, const char* info, float rssi, float snr) {
     oled.clearDisplay();
     oled.setTextSize(1);
     oled.setTextColor(SSD1306_WHITE);
@@ -452,6 +460,41 @@ static void updateUI(const char* status, const char* info, float rssi = 0, float
     oled.setCursor(0, 56);
     oled.print(info);
     oled.display();
+}
+
+static bool isSosAlertActive(uint32_t now) {
+    return g_sosAlertActive && now - g_sosAlertStartedAt < SOS_ALERT_HOLD_MS;
+}
+
+static void showSosAlert(const char* info) {
+    DisplayLock display;
+    if (!display || g_displayShuttingDown) return;
+    drawUI("SOS", info, 0, 0);
+    g_sosAlertStartedAt = nowMs();
+    g_sosAlertActive = true;
+}
+
+static void updateUI(const char* status, const char* info, float rssi = 0, float snr = 0) {
+    DisplayLock display;
+    if (!display || g_displayShuttingDown) return;
+
+    static uint32_t lastDraw = 0;
+    static char lastStatus[24] = {0};
+    static char lastInfo[24] = {0};
+    const uint32_t now = nowMs();
+    if (isSosAlertActive(now)) return;
+
+    const bool alertExpired = g_sosAlertActive;
+    g_sosAlertActive = false;
+    const bool changed = strcmp(status, lastStatus) != 0 || strcmp(info, lastInfo) != 0;
+    if (!alertExpired && ((!changed && now - lastDraw < 1000) || now - lastDraw < 200)) return;
+    lastDraw = now;
+    strncpy(lastStatus, status, sizeof(lastStatus) - 1);
+    strncpy(lastInfo, info, sizeof(lastInfo) - 1);
+    lastStatus[sizeof(lastStatus) - 1] = '\0';
+    lastInfo[sizeof(lastInfo) - 1] = '\0';
+
+    drawUI(status, info, rssi, snr);
 }
 
 // ============================================================================
@@ -1678,7 +1721,7 @@ static void dispatchOnionDelivered(uint32_t origSender, uint8_t type,
             break;
         case MSG_SOS_MEDIC:
             Serial.printf("[ONION] !!! SOS from %08X !!!\n", origSender);
-            updateUI("SOS", "SOS (onion)");
+            showSosAlert("SOS (onion)");
             break;
         case MSG_CHAT: {
             char buf[MAX_MESSAGE_BYTES + 1];
@@ -1936,7 +1979,7 @@ static void processFinalMessage(GPacket& frame, uint8_t* data, uint16_t len) {
 
     switch (type) {
         case MSG_SOS_MEDIC:
-            updateUI("SOS", "SOS MEDICO");
+            showSosAlert("SOS MEDICO");
             break;
         case MSG_CHAT: {
             char buf[MAX_MESSAGE_BYTES + 1];
@@ -2561,9 +2604,18 @@ static void serialTick() {
 // 28. SLEEP
 // ============================================================================
 static void enterSleep() {
+    {
+        DisplayLock display;
+        if (!display || isSosAlertActive(nowMs())) return;
+    }
     updateUI("SLEEP", "bye");
     delay(200);
-    oled.ssd1306_command(SSD1306_DISPLAYOFF);
+    {
+        DisplayLock display;
+        if (!display || isSosAlertActive(nowMs())) return;
+        g_displayShuttingDown = true;
+        oled.ssd1306_command(SSD1306_DISPLAYOFF);
+    }
     server.end();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -2688,6 +2740,7 @@ void setup() {
     Serial.printf("myID=%08X policy=%s\n", myID, policyName(g_policy));
 
     stateMutex = xSemaphoreCreateRecursiveMutex();
+    g_displayMutex = xSemaphoreCreateMutexStatic(&g_displayMutexStorage);
     txQueue    = xQueueCreate(16, sizeof(TxRequest));
     bleRxQueue = xQueueCreate(8, sizeof(GPacket));
 
