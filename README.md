@@ -156,8 +156,6 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 
 ### Firmware
 
-| Channel | Version | Link |
-|---|---|---|
 The firmware is an unreleased alpha. [Build from source](CONTRIBUTING.md#development-environment-setup) or check [GitHub Releases](https://github.com/qorlyn/qorlyn-firmware/releases) for published builds.
 
 ### Getting Started
@@ -166,6 +164,8 @@ The firmware is an unreleased alpha. [Build from source](CONTRIBUTING.md#develop
 2. **Check the [hardware requirements](https://qorlyn.org/docs/hardware)**
 3. **Follow the [first boot guide](https://qorlyn.org/docs/first-boot)**
 4. **Join the [Discord](https://qorlyn.org/discord)** for support
+
+For the local Web UI, get the node's AP and Web passwords from its serial console, connect to `QORLYN-XXXXXXXX`, and open the AP URL printed at boot or shown by the serial `W` command. See [local credential setup and recovery](SECURITY.md#local-credential-setup-and-recovery).
 
 ### Project Files
 
@@ -182,20 +182,18 @@ The firmware is an unreleased alpha. [Build from source](CONTRIBUTING.md#develop
 
 **Version:** v0.1.0-alpha
 
-**Working / Verified on hardware:**
-- Kyber-512 handshake via BLE
-- X25519 key exchange
-- End-to-end encrypted chat
-- Full Web UI
-- Peer management with policies, whitelists, and blocklists
+**Earlier hardware results:**
+- The earlier Kyber-512 and X25519 exchange, encrypted chat, BLE, LoRa, AP and Web controls ran on two Heltec boards.
 
-**Pending hardware validation or disabled:**
-- Encrypted SOS and onion loopback retests
-- Multi-hop onion delivery and end-to-end ACK
-- Wi-Fi STA discovery (disabled)
-- Deep sleep and RTC recovery
-- Voice (Codec2, in development)
-- GPS, sensors (in development)
+**Current firmware, hardware validation pending:**
+- Signed peer enrollment and verification, encrypted direct chat and SOS, and reliable delivery through retransmission.
+- Priority OLED alerts, onion loopback, multi-hop delivery and end-to-end acknowledgment.
+- Provisioned Wi-Fi STA discovery alongside BLE, LoRa and the Web UI, plus per-device AP and Web credentials.
+- Deep sleep, RTC recovery and the 24-hour stability run.
+
+**In development:**
+- Voice (Codec2)
+- GPS and sensors
 
 **Coming soon:**
 - OTA firmware updates

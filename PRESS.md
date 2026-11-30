@@ -102,20 +102,17 @@ We would rather lose a reader than mislead those who trust us.
 
 ## Current Status (v0.1.0-alpha)
 
-**Working / Verified on hardware:**
-- Kyber-512 handshake via BLE
-- X25519 key exchange
-- End-to-end encrypted chat
-- Full Web UI
-- Peer management with policies, whitelists, blocklists
+**Earlier hardware results:**
+- The previous Kyber-512 and X25519 exchange, encrypted chat, BLE, LoRa, AP and Web controls ran on two Heltec boards.
 
-**Pending hardware validation or disabled:**
-- Encrypted SOS and onion loopback retests
-- Multi-hop onion delivery and end-to-end ACK
-- Wi-Fi STA discovery (disabled)
-- Deep sleep and RTC recovery
-- Voice (Codec2, in development)
-- GPS, sensors (in development)
+**Current firmware, hardware validation pending:**
+- Signed peer enrollment, encrypted direct chat and SOS, and retry status.
+- Priority OLED alerts, onion loopback, multi-hop delivery and end-to-end acknowledgment.
+- Provisioned Wi-Fi STA discovery, per-device AP and Web credentials, deep sleep and RTC recovery.
+
+**In development:**
+- Voice (Codec2)
+- GPS and sensors
 
 **Coming soon:**
 - OTA firmware updates
