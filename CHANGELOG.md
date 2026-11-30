@@ -12,7 +12,7 @@ Versioning follows [Semantic Versioning](https://semver.org/lang/it/). ## [Unrel
 - End-to-end ACK for onion routing using an encrypted opaque token
 - Multi-protocol transport: LoRa + WiFi STA/AP + BLE peripheral/central
 - Automatic transport selection per peer (`lastSeenProto`)
-- Plaintext fallback notification on OLED and Web UI
+- Explicit emergency plaintext actions for direct chat and SOS
 - Full Web UI with management for peers, policies, whitelists, blocklists, and onion routing
 - Extended serial commands (`H`, `C`, `S`, `B`, `O`, `M`, `p`, `P`, `W`, `i`, `F`, `X`, `Z`, `Y`, `R`, `k`, `x`)
 - Periodic heartbeat with X25519 public key broadcast (every 30s)
@@ -28,9 +28,11 @@ Versioning follows [Semantic Versioning](https://semver.org/lang/it/). ## [Unrel
 - `transmitFrame` recognizes handshakes and broadcasts across all protocols
 - `sendAckBitmap` uses `g_lastRxProto` instead of `selectProtoFor`
 - Onion routing: - Skip peer check for `path[i] == myID`
-- Plaintext warning moved to serial output only (no longer displayed on OLED)
+- Direct chat and SOS require successful encryption in the serial interface and Web UI. Public broadcast chat remains available.
 
 ### Fixed
+- Lost transport acknowledgements now trigger fragment retries without delivering the same message twice.
+- Direct and onion sends report queue acceptance, transport failures, timeouts and acknowledgement separately.
 - Boot loop caused by `OLED_PWR=32` conflicting with octal PSRAM
 - `assert failed: tcp_alloc` crash during AsyncWebServer initialization
 - `mbedtls_md5_starts_ret` undeclared (renamed in mbedtls 3.x)

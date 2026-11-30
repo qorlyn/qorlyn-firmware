@@ -25,7 +25,7 @@ Born from the need for truly secure, independent, and low-cost communication in 
 | **Status** | Alpha (v0.1.0-alpha) |
 | **License** | AGPL-3.0 |
 | **Hardware Tested** | Heltec Meshtastic LoRa 32 v3.2 |
-| **Tests Passed** | 70+ |
+| **Hardware test results** | [STATUS.md](STATUS.md) |
 | **Active Nodes** | 0 (pre-release) |
 | **GitHub Stars** | 0 (new project) |
 | **Website** | https://qorlyn.org |
@@ -56,10 +56,10 @@ In 2026, we are promised freedom, safety, and a future-ready existence. Yet cens
 ## How It Works
 
 ### Post-Quantum Cryptography
-Kyber-512, the NIST standard designed to withstand future quantum computers. Each session uses ephemeral keys that are destroyed after use.
+Kyber-512 establishes a shared secret for direct chat encrypted with AES-256-GCM. The alpha retains session state across warm resets. The [security policy](SECURITY.md) documents the implementation limits.
 
 ### Onion Routing
-Each packet passes through three random nodes before reaching its destination. No single node sees both the sender and the recipient. Tor model, adapted for radio.
+The alpha implements layered encryption for a user-supplied route. Multi-hop delivery and end-to-end acknowledgements are pending hardware validation.
 
 ### LoRa Transport
 Spread-spectrum modulation, license-free ISM band (868 MHz in Europe). Up to 12 km range in open terrain with 1.5W. Operates below the noise floor. Jamming-resistant.
@@ -102,21 +102,17 @@ We would rather lose a reader than mislead those who trust us.
 
 ## Current Status (v0.1.0-alpha)
 
-**Working / Verified on hardware:**
-- Kyber-512 handshake via BLE
-- X25519 key exchange
-- End-to-end encrypted chat
-- Single-hop onion routing
-- Full Web UI
-- Peer management with policies, whitelists, blocklists
-- RTC persistence
+**Earlier hardware results:**
+- The previous Kyber-512 and X25519 exchange, encrypted chat, BLE, LoRa, AP and Web controls ran on two Heltec boards.
 
-**Not yet working:**
-- Multi-hop onion routing
-- WiFi STA discovery
-- Deep sleep
-- Voice (Codec2, in development)
-- GPS, sensors (in development)
+**Current firmware, hardware validation pending:**
+- Signed peer enrollment, encrypted direct chat and SOS, and retry status.
+- Priority OLED alerts, onion loopback, multi-hop delivery and end-to-end acknowledgment.
+- Provisioned Wi-Fi STA discovery, per-device AP and Web credentials, deep sleep and RTC recovery.
+
+**In development:**
+- Voice (Codec2)
+- GPS and sensors
 
 **Coming soon:**
 - OTA firmware updates
@@ -124,7 +120,7 @@ We would rather lose a reader than mislead those who trust us.
 - PCB production
 - Hardware certifications
 
-*Full details in STATUS.md and ROADMAP.md.*
+The alpha is available as source code. See [STATUS.md](STATUS.md), [ROADMAP.md](ROADMAP.md), and the [hardware test plan](docs/TEST_PLAN.md).
 
 ---
 
@@ -168,11 +164,11 @@ Qorlyn is a decentralized, post-quantum, censorship-resistant mesh communication
 **200 words:**
 Qorlyn is a decentralized, post-quantum, censorship-resistant mesh communication protocol. It operates entirely without internet, SIM cards, servers, or permissions. Every device is a node; every node is an equal peer. The network forms where it is needed and dissolves when no longer required.
 
-Qorlyn uses Kyber-512, the NIST post-quantum standard, for encryption. Each session uses ephemeral keys destroyed after use. Onion routing ensures no single node sees both sender and recipient. LoRa transport provides up to 12 km range in open terrain, operating below the noise floor and resistant to jamming.
+Qorlyn uses Kyber-512 to establish keys for direct encrypted chat. The firmware implements X25519 onion layers for user-supplied routes, with multi-hop delivery still pending hardware validation. LoRa transport provides up to 12 km range in open terrain, operating below the noise floor and resistant to jamming.
 
 The project is open source under AGPL-3.0. Four device models are available: Qorlyn Vanilla (civilians, students, protesters), Qorlyn Lynx (activists, journalists, hikers), Qorlyn Lynx Blackout (journalists at risk, critical personnel), and Qorlyn BlackSil (war reporters, NGOs, private security).
 
-Qorlyn was founded in April 2026 by Emanuele Ferraro, a thirteen-year-old independent developer from Italy, who believes freedom of expression is a fundamental human right. The project is currently in alpha (v0.1.0-alpha) and has passed over 70 tests on Heltec Meshtastic LoRa 32 v3.2 hardware.
+Qorlyn was founded in April 2026 by Emanuele Ferraro, a thirteen-year-old independent developer from Italy, who believes freedom of expression is a fundamental human right. The project is currently an unreleased alpha, with its verified hardware results recorded in [STATUS.md](STATUS.md).
 
 ---
 

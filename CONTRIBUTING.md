@@ -156,30 +156,22 @@ The commit body explains why, not what (the diff already says that).
 
 ## Development Environment Setup
 
-Requirements:
-- Arduino IDE 2.x or PlatformIO
-- ESP32 core 3.x (esp32s3)
-- RadioLib 7.x
-- ESPAsyncWebServer (ESP32Async fork)
-- AsyncTCP (ESP32Async fork, version 3.3.3 or later)
-- Adafruit SSD1306 and Adafruit GFX
-- pqc_kyber (manual installation)
+Install [Arduino CLI 1.3.1](https://github.com/arduino/arduino-cli/releases/tag/v1.3.1). From the root of a clean checkout, run:
 
-Build:
-1. Clone the repository.
-2. Open firmware/firmware.ino (or main.cpp) in the IDE.
-3. Ensure build_opt.h contains the required defines. Refer to the README for the exact flags.
-4. Select board: ESP32S3 Dev Module.
-5. Compile.
+```sh
+arduino-cli compile --profile heltec-v3 --jobs 2 --output-dir build firmware
+```
 
-Flash:
-1. Connect the Heltec V3.2 via USB-C.
-2. Select the correct serial port.
-3. Click Upload.
-4. Open the Serial Monitor at 115200 baud.
+The [build profile](firmware/sketch.yaml) pins the board target, ESP32 platform and libraries. Arduino CLI downloads these dependencies on first use. The main sketch is [firmware/firmware.ino](firmware/firmware.ino). The Kyber sources and compiler flags are included in the repository.
 
-Testing:
-There is no automated test suite. Tests are manual, on real hardware. See docs/TEST_PLAN.md for the procedure.
+Connect a Heltec LoRa 32 V3.2 by USB and identify its port with `arduino-cli board list`. Replace `PORT` with the board's serial port, such as `COM5` or `/dev/ttyACM0`:
+
+```sh
+arduino-cli upload --profile heltec-v3 --input-dir build --port PORT firmware
+arduino-cli monitor --port PORT --config baudrate=115200
+```
+
+Run the [hardware test plan](docs/TEST_PLAN.md) on two Heltec boards and attach the results to the pull request. The plan also includes a follow-up for three-board onion routing.
 
 ## Reporting a Vulnerability
 

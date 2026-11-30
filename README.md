@@ -70,11 +70,11 @@ Yet censorship remains archaic; we are responding from the future—the very fut
 
 ### Post-quantum cryptography
 
-Kyber-512, the NIST standard designed to withstand future quantum computers. Each session uses ephemeral keys that are destroyed after use. Even if someone records the traffic today, they will be unable to decrypt it tomorrow.
+Kyber-512 establishes a shared secret for direct chat encrypted with AES-256-GCM. The alpha retains session state across warm resets. See [the security policy](SECURITY.md) for the limits of peer authentication and key retention.
 
 ### Onion routing
 
-Each packet passes through three random nodes before reaching its destination. Each hop knows only the preceding and succeeding nodes. No single node sees both the sender and the recipient. Tor model, adapted for radio.
+The firmware layers encryption for a user-supplied route using X25519 per hop. Loopback, multi-hop delivery, and end-to-end acknowledgements are tracked in the [hardware test plan](docs/TEST_PLAN.md).
 
 ### LoRa Transport
 
@@ -156,11 +156,7 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 
 ### Firmware
 
-| Channel | Version | Link |
-|---|---|---|
-| **Stable** | v0.1.0-alpha | [Download](https://github.com/qorlyn/qorlyn-firmware/releases/latest) |
-| **Development** | main branch | [Clone the repo](https://github.com/qorlyn/qorlyn-firmware) |
-| **Archive** | All releases | [Releases](https://github.com/qorlyn/qorlyn-firmware/releases) |
+The firmware is an unreleased alpha. [Build from source](CONTRIBUTING.md#development-environment-setup) or check [GitHub Releases](https://github.com/qorlyn/qorlyn-firmware/releases) for published builds.
 
 ### Getting Started
 
@@ -168,6 +164,8 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 2. **Check the [hardware requirements](https://qorlyn.org/docs/hardware)**
 3. **Follow the [first boot guide](https://qorlyn.org/docs/first-boot)**
 4. **Join the [Discord](https://qorlyn.org/discord)** for support
+
+For the local Web UI, get the node's AP and Web passwords from its serial console, connect to `QORLYN-XXXXXXXX`, and open the AP URL printed at boot or shown by the serial `W` command. See [local credential setup and recovery](SECURITY.md#local-credential-setup-and-recovery).
 
 ### Project Files
 
@@ -184,28 +182,27 @@ The complete [threat model](https://qorlyn.org/threat-model) is public. Read it 
 
 **Version:** v0.1.0-alpha
 
-**Working / Verified on hardware:**
-- Kyber-512 handshake via BLE
-- X25519 key exchange
-- End-to-end encrypted chat
-- Single-hop onion routing
-- Full Web UI
-- Peer management with policies, whitelists, and blocklists
-- RTC persistence
+**Earlier hardware results:**
+- The earlier Kyber-512 and X25519 exchange, encrypted chat, BLE, LoRa, AP and Web controls ran on two Heltec boards.
 
-**Not verified / Not yet working:**
-- Multi-hop onion routing
-- WiFi STA discovery (stack issue)
-- Deep sleep
-- Voice (Codec2, in development)
-- GPS, sensors (in development)
+**Current firmware, hardware validation pending:**
+- Signed peer enrollment and verification, encrypted direct chat and SOS, and reliable delivery through retransmission.
+- Priority OLED alerts, onion loopback, multi-hop delivery and end-to-end acknowledgment.
+- Provisioned Wi-Fi STA discovery alongside BLE, LoRa and the Web UI, plus per-device AP and Web credentials.
+- Deep sleep, RTC recovery and the 24-hour stability run.
+
+**In development:**
+- Voice (Codec2)
+- GPS and sensors
 
 **Coming soon:**
 - OTA firmware updates
 - PUF, secure boot
 - PCB production
 - Hardware device certifications
-Full details in [`STATUS.md`](STATUS.md) and [`ROADMAP.md`](ROADMAP.md). ---
+See [STATUS.md](STATUS.md), [ROADMAP.md](ROADMAP.md), and the [hardware test plan](docs/TEST_PLAN.md).
+
+---
 
 ## Contributing
 

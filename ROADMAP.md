@@ -1,27 +1,26 @@
 # Roadmap
 
 Planned next steps for Qorlyn firmware.
-Items are listed by priority. ## Short term (immediate)
+Items are listed by priority.
+
+## Short term (immediate)
 
 ### Testing and verification
-- [ ] Retest **encrypted SOS** after `&empty` fix
+- [ ] Retest encrypted SOS and the 10-second OLED alert under ordinary traffic
 - [ ] Retest **onion loopback** after `path[i]==myID` fix
-- [ ] Regression test on **encrypted chat**
+- [ ] Retest encrypted chat, lost ACK and missing-fragment recovery on hardware
 - [ ] Verify that peer state remains `ESTABLISHED` during operations
 
-### Re-enabling features
-- [ ] Re-enable `wifiStaTry()` and verify that the 16 KB `mainTask` supports it
-- [ ] Test end-to-end WiFi STA discovery
-- [ ] Verify no crashes occur when both BLE and WiFi are active
+### Wi-Fi STA hardware validation
+- [x] Restore STA discovery with a bounded asynchronous scan
+- [ ] Verify provisioned STA association, UDP traffic and reconnection on two Heltec boards
+- [ ] Verify unique AP and Web credentials, serial rotation, local recovery and authorized Web mutations
+- [ ] Measure stack high-water marks and confirm BLE, LoRa and the Web UI stay responsive
 
 ## Medium term
 
 ### Radio coexistence
-- [ ] Resolve BLE + WiFi coexistence:
-- time-slicing: alternate WiFi and BLE every N ms
-- dynamic priority based on target peer
-- automatic fallback to other protocol
-- [ ] Replace blocking `WiFi.scanNetworks()` with asynchronous scan
+- [ ] Measure behavior under sustained BLE and Wi-Fi traffic after the STA bench checks
 
 ### Peer robustness
 - [ ] Improve `lastSeenProto` logic with hysteresis
@@ -42,8 +41,8 @@ Items are listed by priority. ## Short term (immediate)
 
 ### Stability
 - [ ] 24-hour stability test
-- [ ] Deep sleep test with wake-up from... radio/button/timer
-- [ ] SOS test without session (plaintext fallback)
+- [ ] Run the [sleep, wake and RTC acceptance plan](docs/DEEP_SLEEP_TEST_PLAN.md) for radio, button and timer wakes
+- [ ] Verify ordinary direct SOS refuses sends without a session, and verify explicit emergency plaintext
 - [ ] End-to-end blocklist/whitelist test
 
 ### Documentation
@@ -78,5 +77,6 @@ These features require additional hardware or major architectural decisions. ###
 ### Optional features
 - [ ] **Multi-hop ACK** without path disclosure
 - [ ] **Forward secrecy sessions** (periodic re-keying)
-- [ ] **Handshake authentication** (PSK or signature) against MITM
+- [x] **Signed handshake and peer fingerprint enrollment**
+- [ ] **Authenticated handshake** acceptance run on two Heltec boards
 - [ ] **Topological discovery** — optimized routing
